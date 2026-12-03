@@ -1,0 +1,278 @@
+#include "mujoco_sim.hpp"
+
+#include <yaml-cpp/yaml.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+void require(bool value, const std::string& label) {
+  if (!value) throw std::runtime_error(label);
+}
+void near(double a, double b, double tolerance, const std::string& label) {
+  require(std::isfinite(a) && std::abs(a - b) <= tolerance, label);
+}
+
+void requireZeroExternalForces(g1::MujocoSim& sim) {
+  const auto* wrench = sim.data()->xfrc_applied;
+  require(std::all_of(wrench, wrench + 6 * sim.model()->nbody, [](double x) { return x == 0.0; }),
+          "all xfrc_applied components must be exactly zero in unperturbed RL_WALK");
+}
+
+struct TempDirectory {
+  std::filesystem::path path = std::filesystem::temp_directory_path() /
+      ("g1_sim_contracts_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  TempDirectory() { std::filesystem::create_directory(path); }
+  ~TempDirectory() { std::error_code error; std::filesystem::remove_all(path, error); }
+};
+
+void testHistory() {
+  g1::RingBuffer ring(2, 3);
+  const auto read = [&]() { std::vector<float> out; ring.appendFlattened(out); return out; };
+  ring.push({1, 10});
+  require(read() == std::vector<float>({1, 10, 1, 10, 1, 10}), "first frame must fill all history slots");
+  ring.push({2, 20});
+  require(read() == std::vector<float>({1, 10, 1, 10, 2, 20}), "second frame order");
+  ring.push({3, 30});
+  ring.push({4, 40});
+  require(read() == std::vector<float>({2, 20, 3, 30, 4, 40}), "wrapped oldest -> newest order");
+  ring.reset();
+  ring.push({9, 90});
+  require(read() == std::vector<float>({9, 90, 9, 90, 9, 90}), "reset must discard previous episode");
+
+  const std::vector<g1::ObservationTerm> terms = {
+      {"one", {2.0}, {{-1.0, 1.0}}, 3}, {"two", {1.0, 1.0}, {{-10.0, 10.0}, {-10.0, 10.0}}, 2}};
+  g1::ObsBuffer obs(terms);
+  require(obs.push({{4}, {3, 4}}) == std::vector<float>({2, 2, 2, 3, 4, 3, 4}), "clip before scale; term-major first frame");
+  require(obs.push({{-4}, {5, 6}}) == std::vector<float>({2, 2, -2, 3, 4, 5, 6}), "heterogeneous independent history lengths");
+  obs.reset();
+  require(obs.push({{0}, {1, 2}}) == std::vector<float>({0, 0, 0, 1, 2, 1, 2}), "term reset refill");
+  std::cout << "PASS: history refill, wrapping, reset, term-major layout, clip-before-scale\n";
+}
+
+void writeYaml(const std::filesystem::path& path, const YAML::Node& yaml) {
+  std::ofstream out(path);
+  out << yaml;
+}
+
+void testConfig(const std::filesystem::path& root, const TempDirectory& temp) {
+  const auto source = root / "policies/day1_smoke/params/deploy.yaml";
+  auto yaml = YAML::LoadFile(source.string());
+  yaml["joint_ids_map"][1] = yaml["joint_ids_map"][0].as<int>();
+  const auto path = temp.path / "invalid.yaml";
+  writeYaml(path, yaml);
+  bool rejected = false;
+  try { g1::DeployConfig::load(path.string()); } catch (const std::exception&) { rejected = true; }
+  require(rejected, "duplicate SDK mapping must fail");
+  yaml = YAML::LoadFile(source.string());
+  YAML::Node names(YAML::NodeType::Sequence);
+  for (std::size_t s = 0; s < g1::kJoints; ++s) names.push_back("custom_" + std::to_string(s));
+  yaml["joint_names"] = names;
+  yaml["actions"]["JointPositionAction"]["clip"]["custom_.*"].push_back(-0.5);
+  yaml["actions"]["JointPositionAction"]["clip"]["custom_.*"].push_back(0.5);
+  writeYaml(path, yaml);
+  const auto c = g1::DeployConfig::load(path.string());
+  require(c.joint_names[6] == "custom_6" && c.decimation == 10 && c.observationSize() == 480,
+          "explicit joint names and timing");
+  near(c.action_clip[1].apply(9), 0.5, 0, "regex action clip");
+  std::cout << "PASS: real YAML dimensions, mapping validation, explicit names, action clip\n";
+}
+
+std::filesystem::path makeModel(const TempDirectory& temp, bool missing_actuator) {
+  const auto path = temp.path / (missing_actuator ? "missing.xml" : "permuted.xml");
+  std::ofstream out(path);
+  out << "<mujoco><option timestep='0.01'/><worldbody>"
+      << "<body name='dummy'><joint name='dummy_hinge'/><inertial pos='0 0 0' mass='1' diaginertia='1 1 1'/></body>"
+      << "<body name='pelvis' pos='0 0 0.793'><joint name='nonstandard_free' type='free'/>"
+      << "<inertial pos='0 0 0' mass='5' diaginertia='1 1 1'/>";
+  // 关节顺序反转，前置非受控关节，freejoint 地址也不再为零。
+  for (int s = 28; s >= 0; --s)
+    out << "<body name='link_" << s << "'><joint name='" << g1::sdkJointNames()[s]
+        << "'/><inertial pos='0 0 0' mass='0.1' diaginertia='0.1 0.1 0.1'/></body>";
+  out << "</body></worldbody><actuator>";
+  for (int a = 0; a < 29 - (missing_actuator ? 1 : 0); ++a) {
+    const int s = (a * 7) % 29;
+    out << "<motor joint='" << g1::sdkJointNames()[s] << "'";
+    if (s != 0) out << " ctrlrange='-88 88'";
+    if (s == 1) out << " forcerange='-12 12'";
+    out << "/>";
+  }
+  out << "</actuator></mujoco>";
+  return path;
+}
+
+void testPhysics(const std::filesystem::path& root, const TempDirectory& temp) {
+  auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  const auto policy_path = (root / "policies/day1_smoke/exported/policy.onnx").string();
+  // 非均匀动作缩放可检测误用 SDK 下标或重复缩放；clip 限制处理后的目标位置。
+  for (std::size_t p = 0; p < g1::kJoints; ++p) config.action_scale[p] = 0.01 * (p + 1);
+  config.action_clip[0] = {-0.02, 0.02};
+  g1::MujocoSim sim(config, makeModel(temp, false).string(), policy_path, g1::StandupMode::Direct);
+  auto* m = sim.model();
+  auto* d = sim.data();
+  require(sim.freeQposAdr() == 1 && sim.freeDofAdr() == 1, "freejoint addresses must be dynamic");
+  near(m->opt.timestep, 0.002, 0, "force 500 Hz timestep");
+  near(sim.bindings()[0].torque_limit, 88, 0, "hardware fallback without ctrlrange");
+  near(sim.bindings()[1].torque_limit, 12, 0, "forcerange must constrain torque");
+  const int qadr = sim.freeQposAdr(), vadr = sim.freeDofAdr();
+  const auto verify_direct_reset = [&]() {
+    require(sim.state() == g1::State::RL_WALK && d->time == 0.0 && sim.evaluation().inference_us.empty(),
+            "direct reset must enter RL_WALK at t=0 before the first inference");
+    const std::array<double, 7> expected_base{0, 0, 0.80, 1, 0, 0, 0};
+    require(std::equal(expected_base.begin(), expected_base.end(), d->qpos + qadr), "direct base pose");
+    near(d->xpos[3 * sim.pelvisBodyId() + 2], 0.80, 0, "direct reset refreshes kinematics");
+    require(std::all_of(d->qvel, d->qvel + m->nv, [](double v) { return v == 0.0; }), "direct reset zero velocity");
+    for (std::size_t p = 0; p < g1::kJoints; ++p) {
+      const auto& binding = sim.bindings()[config.joint_ids_map[p]];
+      near(d->qpos[binding.qpos_adr], config.default_joint_pos[p], 0, "direct reset policy pose");
+    }
+    requireZeroExternalForces(sim);
+  };
+  verify_direct_reset();
+  const Eigen::Quaterniond yaw(Eigen::AngleAxisd(2.9, Eigen::Vector3d::UnitZ()));
+  d->qpos[qadr + 3] = yaw.w(); d->qpos[qadr + 4] = yaw.x();
+  d->qpos[qadr + 5] = yaw.y(); d->qpos[qadr + 6] = yaw.z();
+  const auto world_v = yaw * Eigen::Vector3d(0.3, -0.2, 0.1);
+  for (int i = 0; i < 3; ++i) { d->qvel[vadr + i] = world_v[i]; d->qvel[vadr + 3 + i] = i + 1; }
+  mj_forward(m, d);
+  require(!sim.fallen(), "large yaw alone must not cause fall");
+  require((sim.projectedGravity() - Eigen::Vector3d(0, 0, -1)).norm() < 1e-12, "projected gravity ignores yaw");
+  require((sim.bodyLinearVelocity() - Eigen::Vector3d(0.3, -0.2, 0.1)).norm() < 1e-12, "world -> body linear velocity");
+  require((sim.bodyAngularVelocity() - Eigen::Vector3d(1, 2, 3)).norm() < 1e-12, "angular velocity must not rotate twice");
+  const auto tilt = yaw * Eigen::Quaterniond(Eigen::AngleAxisd(1.06, Eigen::Vector3d::UnitX()));
+  d->qpos[qadr + 3] = tilt.w(); d->qpos[qadr + 4] = tilt.x();
+  d->qpos[qadr + 5] = tilt.y(); d->qpos[qadr + 6] = tilt.z();
+  mj_forward(m, d);
+  require(sim.fallen(), "tilt > 1.05 must trigger fall");
+  sim.reset();
+  d->qpos[qadr + 2] = 0.34;
+  mj_forward(m, d);
+  require(sim.fallen(), "pelvis height < 0.35 must trigger fall");
+  sim.reset();
+  sim.setCommand({0.3, 0.0, 0.0});
+  for (std::size_t p = 0; p < g1::kJoints; ++p) {
+    const auto& binding = sim.bindings()[config.joint_ids_map[p]];
+    d->qpos[binding.qpos_adr] = config.default_joint_pos[p] + 0.001 * (p + 1);
+    d->qvel[binding.dof_adr] = 0.01 * (config.joint_ids_map[p] + 1);
+  }
+  mj_forward(m, d);
+  const auto raw = sim.rawObservationTerms();
+  for (std::size_t t = 0; t < config.observations.size(); ++t) {
+    if (config.observations[t].name == "joint_pos_rel")
+      for (std::size_t p = 0; p < g1::kJoints; ++p) near(raw[t][p], 0.001 * (p + 1), 1e-7, "policy-order joint position");
+    if (config.observations[t].name == "joint_vel_rel")
+      for (std::size_t p = 0; p < g1::kJoints; ++p) near(raw[t][p], 0.01 * (config.joint_ids_map[p] + 1), 1e-7, "policy-order joint velocity");
+  }
+  g1::ObsBuffer obs(config.observations);
+  g1::OnnxPolicy reference(policy_path);
+  const auto action = reference.infer(obs.push(raw));
+  g1::JointArray expected_tau{};
+  for (std::size_t p = 0; p < g1::kJoints; ++p) {
+    const int s = config.joint_ids_map[p];
+    const auto& b = sim.bindings()[s];
+    const double desired = config.action_clip[p].apply(action[p] * config.action_scale[p] + config.action_offset[p]);
+    expected_tau[s] = std::clamp(config.stiffness[s] * (desired - d->qpos[b.qpos_adr]) -
+        config.damping[s] * d->qvel[b.dof_adr], -b.torque_limit, b.torque_limit);
+  }
+  sim.step(true);
+  require(sim.state() == g1::State::RL_WALK, "direct mode remains in RL_WALK on first tick");
+  requireZeroExternalForces(sim);
+  for (std::size_t s = 0; s < g1::kJoints; ++s)
+    near(d->ctrl[sim.bindings()[s].act_id], expected_tau[s], 1e-8, "SDK gains / policy targets / actuator mapping PD");
+  const auto after = sim.rawObservationTerms();
+  for (std::size_t t = 0; t < config.observations.size(); ++t)
+    if (config.observations[t].name == "last_action")
+      for (std::size_t p = 0; p < g1::kJoints; ++p) near(after[t][p], action[p], 0, "last_action must contain raw network output");
+  require(sim.evaluation().inference_us.size() == 1, "one initial inference");
+  for (int i = 0; i < 9; ++i) {
+    sim.step(true);
+    requireZeroExternalForces(sim);
+  }
+  require(sim.evaluation().inference_us.size() == 1, "hold actions across decimation");
+  sim.step(true);
+  require(sim.evaluation().inference_us.size() == 2, "inference at tenth physics tick");
+  sim.emergencyStop("test");
+  for (std::size_t s = 0; s < g1::kJoints; ++s) {
+    const auto& b = sim.bindings()[s];
+    near(d->ctrl[b.act_id], std::clamp(-config.damping[s] * d->qvel[b.dof_adr], -b.torque_limit, b.torque_limit),
+         1e-12, "E_STOP must apply only damping");
+  }
+  sim.reset();
+  verify_direct_reset();
+  bool rejected = false;
+  try { g1::MujocoSim invalid(config, makeModel(temp, true).string(), policy_path, g1::StandupMode::Direct); }
+  catch (const std::exception&) { rejected = true; }
+  require(rejected, "missing actuator must fail startup");
+  std::cout << "PASS: permuted joints/actuators, nonzero freejoint addresses, frames, falls, PD, decimation, E_STOP/reset, missing actuator\n";
+}
+
+void testHarness(const std::filesystem::path& root) {
+  const auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  g1::MujocoSim sim(config, (root / "assets/g1/scene_29dof.xml").string(),
+                   (root / "policies/day1_smoke/exported/policy.onnx").string(), g1::StandupMode::Harness);
+  auto* d = sim.data();
+  const int pelvis = sim.pelvisBodyId();
+  const auto tilt = [&]() { return std::acos(std::clamp(-sim.projectedGravity().z(), -1.0, 1.0)); };
+  const auto check_supported = [&]() {
+    require(sim.state() == g1::State::STAND_UP, "harness maintains STAND_UP");
+    require(d->xfrc_applied[6 * pelvis + 2] > 0.0, "harness must support pelvis during STAND_UP");
+    near(d->xpos[3 * pelvis + 2], 0.79, 0.02, "harness pelvis height");
+    const double angle = tilt();
+    if (angle >= 0.02)
+      throw std::runtime_error("harness pelvis tilt " + std::to_string(angle) + " rad at t=" +
+                               std::to_string(d->time) + " s exceeds 0.02 rad");
+  };
+  const auto check_release = [&](bool auto_walk) {
+    require(tilt() < 0.05, "pelvis tilt at harness release must be below 0.05 rad");
+    sim.step(auto_walk);
+    require(sim.state() == g1::State::RL_WALK, "release must start RL_WALK");
+    require(sim.evaluation().inference_us.size() == 1, "first inference must run on the release step");
+    requireZeroExternalForces(sim);
+    for (int i = 0; i < 20; ++i) {
+      sim.step(auto_walk);
+      require(sim.state() == g1::State::RL_WALK, "check multiple RL_WALK steps");
+      requireZeroExternalForces(sim);
+    }
+  };
+
+  // GUI 在 1 秒过后仍受支撑，按 Enter 后在下一物理步释放。
+  for (int i = 0; i < 750; ++i) {
+    sim.step(false);
+    check_supported();
+  }
+  sim.requestWalk();
+  check_release(false);
+
+  // Headless 无需按键，在完整 500 步起立后启动第一帧推理。
+  sim.reset();
+  for (int i = 0; i < 500; ++i) {
+    sim.step(true);
+    check_supported();
+  }
+  near(d->time, 1.0, 1e-10, "automatic release time");
+  check_release(true);
+  std::cout << "PASS: harness height/tilt, GUI waiting, automatic release, exact zero RL external forces\n";
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    if (argc != 2) throw std::invalid_argument("expected repository root argument");
+    const std::filesystem::path root(argv[1]);
+    TempDirectory temp;
+    testHistory();
+    testConfig(root, temp);
+    testPhysics(root, temp);
+    testHarness(root);
+    std::cout << "All simulation contracts PASSED\n";
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "Contract test FAILED: " << error.what() << '\n';
+    return 1;
+  }
+}

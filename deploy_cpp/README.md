@@ -1,0 +1,146 @@
+# G1 C++17 MuJoCo Sim2Sim
+
+独立运行 MuJoCo 与 ONNX Runtime CPU 推理，不依赖 unitree_sdk2、ROS2 或训练环境。
+系统依赖为 CMake >= 3.18、C++17 编译器、yaml-cpp、Eigen3、GLFW 和 OpenGL。
+Python 校验额外需要 numpy 与 onnxruntime。
+
+## 构建与运行
+
+在仓库根目录运行。第三方发行包应提供以下文件，运行时 RPATH 指向两者的 `lib/`：
+
+```text
+deploy_cpp/third_party/mujoco/include/mujoco/mujoco.h
+deploy_cpp/third_party/mujoco/lib/libmujoco.so
+deploy_cpp/third_party/onnxruntime/include/onnxruntime_cxx_api.h
+deploy_cpp/third_party/onnxruntime/lib/libonnxruntime.so
+```
+
+若发行包的 SONAME 是 `libonnxruntime.so.1`，其 `lib/` 中也应包含同名文件或软链接。
+可以用 CMake 的 `MUJOCO_ROOT`、`ONNXRUNTIME_ROOT` 覆盖发行包路径。
+
+```bash
+cmake -S deploy_cpp -B deploy_cpp/build -DCMAKE_BUILD_TYPE=Release
+cmake --build deploy_cpp/build -j4
+python scripts/verify_onnx_parity.py
+deploy_cpp/build/g1_sim2sim \
+  --model assets/g1/scene_29dof.xml \
+  --policy policies/day1_smoke/exported/policy.onnx \
+  --config policies/day1_smoke/params/deploy.yaml \
+  --headless --duration 8.0 --cmd 0.3 0.0 0.0
+ctest --test-dir deploy_cpp/build --output-on-failure
+```
+
+`--duration` 表示 **RL_WALK 的仿真秒数**。headless 默认使用 `--standup-mode direct`，
+将骨盆置于 `(0,0,0.80)`，四元数置为单位旋转，29 个关节置为默认角度，速度清零，
+从 t=0 进入 RL。指定 `--standup-mode harness` 时，先用吊带辅助起立 1 秒，再自动进入 RL。
+headless 无需显示服务器，以尽可能快的速度运行固定步长仿真，摔倒后立即切纯阻尼并结束评测。
+退出码：0 为正常结束，1 为配置/模型/推理/物理异常，2 为摔倒或急停。
+示例模型及策略允许提前摔倒，程序不会为达到指定时长修改策略、模型或保护阈值。
+
+替换为 `--gui` 可启动 GLFW 三维界面。GUI 默认不限时，并使用 `harness` 模式。
+1 秒起立后继续保持吊带支撑，按 Enter 才进入 RL。提前按 Enter 会等待起立插值结束。
+GUI 也可显式选择 `direct`，或用 `--duration` 限制 RL 时长。
+GUI 按墙钟时间推进物理，渲染卡顿时会降低仿真实时率，但物理步长和控制间隔始终固定。
+
+| 操作 | 行为 |
+| --- | --- |
+| Enter | STAND_UP → RL_WALK |
+| W / S | vx ±0.1 m/s |
+| A / D | vy ±0.1 m/s |
+| Q / E | wz ±0.1 rad/s |
+| Space | 命令速度归零 |
+| P | 骨盆受到世界 +Y 方向 100 N 推力，持续 0.15 仿真秒 |
+| Backspace | E_STOP，立即切纯阻尼；GUI 继续模拟保护状态 |
+| R | 重置物理、状态机、命令、动作历史和评测统计 |
+| Esc | 退出 GUI |
+| 左键拖动 | 旋转相机，Shift 切换旋转轴 |
+| 右键拖动 | 平移相机，Shift 切换平移平面 |
+| 中键拖动 / 滚轮 | 缩放 |
+
+命令速度按 YAML 的 `commands.base_velocity.ranges` 限幅。
+
+## 真实资产核验与索引约定
+
+当前 `day1_smoke/params/deploy.yaml` 中：
+
+- `step_dt=0.02`；`joint_ids_map` 是 0..28 的 29 维置换。
+- `stiffness`、`damping`、`default_joint_pos`、动作 `scale`、`offset` 均为 29 维；所有 clip 均为 null。
+- 六个观测项按 YAML 顺序为 `base_ang_vel`、`projected_gravity`、`velocity_commands`、
+  `joint_pos_rel`、`joint_vel_rel`、`last_action`；维度为 3、3、3、29、29、29，各保留 5 帧，总长 480。
+- 顶层没有 `joint_names`，使用 `sdkJointNames()` 中显式列出的标准 SDK 名称。
+  `actions.JointPositionAction.joint_names: [.*]` 是动作选择正则，不是具体的关节名列表。
+- 支持顶层 `joint_names` 提供 29 个具体名称，**此列表按 SDK 序排列**，与 Kp/Kd 对齐。
+
+对每个 Policy 下标 p，唯一的映射为 `s=joint_ids_map[p]`。
+Kp/Kd、名称及 MuJoCo 绑定表按 SDK 下标 s；默认角度、动作 scale/offset/clip、ONNX 输出、
+关节位置/速度/上次动作观测均按 Policy 下标 p。模型的关节和 actuator 数组顺序可以不同。
+启动时逐项打印全部 29 个关节的名称、qpos/dof/actuator 地址及有效力矩上限。
+
+`assets/g1/g1_29dof.xml` 和 `scene_29dof.xml` 的核验结果：
+
+- 骨盆 body 为 `pelvis`，自由关节是命名为 `floating_base_joint` 的 `<joint type="free">`。
+  程序先用 `mj_name2id` 找 pelvis，再发现其自由关节名称并解析地址，不依赖自由关节名字或数组偏移。
+- 29 个关节分别是双腿各 6 个、腰 3 个、双臂各 7 个，对应标准 SDK 29 维名称。
+- 29 个执行器均为 `<motor>`，gear/gain 默认是 1，没有 actuator `forcerange`。
+  `ctrlrange`：髋关节及腰 yaw 为 ±88 Nm、膝为 ±139 Nm、踝及腰 roll/pitch 为 ±50 Nm、
+  肩/肘/腕 roll 为 ±25 Nm、腕 pitch/yaw 为 ±5 Nm；joint 的 `actuatorfrcrange` 与之相同。
+- 两个 XML 均未设置 `<option timestep>`；载入后默认 0.002 s，程序仍强制设置为 0.002 s。
+- `mj_name2id` 解析 29 个关节，再通过 `actuator_trnid[2*a]` 匹配执行器。
+  任一缺失/重复、非 hinge 关节、未绑定执行器或非单位力矩 motor 都直接报错。
+  力矩限幅取有效 ctrlrange、forcerange、joint actuatorfrcrange 的最严格对称界限。
+  没有有效 ctrlrange 时按 SDK 序使用实机 88/139/25/5 Nm 表兜底。
+
+## 观测与控制
+
+每项观测先 clip 后 scale，进入该项自己的 RingBuffer。reset 后首次 push 用首帧回填全部 H 槽。
+每项按最旧到最新展开，再按 YAML 的 term 顺序拼接。历史只在推理 tick 推进；
+进入 RL 和重置均清除历史，`last_action` 保存上一原始 ONNX 输出，第一帧为零。
+这些行为对齐 [Isaac Lab CircularBuffer](https://isaac-sim.github.io/IsaacLab/develop/_modules/isaaclab/utils/buffers/circular_buffer.html)
+及 [ObservationManager](https://isaac-sim.github.io/IsaacLab/v2.2.0/_modules/isaaclab/managers/observation_manager.html)。
+
+机身四元数使用 MuJoCo 的 wxyz，重力和世界系 freejoint 线速度通过共轭旋转到机身系；
+freejoint qvel 的后三维已经是机身系角速度，直接读取。
+Actor 只接收上述六项，不包含实际线速度。
+摔倒条件为 `acos(clamp(-projected_gravity.z,-1,1))>1.05` 或 pelvis 世界高度 `<0.35`，
+因此 yaw 不会造成误判。物理步后调用 `mj_forward` 同步姿态和速度对应的运动学状态。
+
+500 Hz 显式 PD 只有一层：
+
+```text
+s = joint_ids_map[p]
+q_des[p] = action[p] * scale[p] + offset[p]
+tau[s] = clip(Kp[s] * (q_des[p] - q[s]) - Kd[s] * dq[s], -tau_max[s], tau_max[s])
+ctrl[act_id[s]] = tau[s]
+```
+
+若动作 clip 非 null，作用于仿射变换后的目标位置，与
+[Isaac Lab JointAction.process_actions](https://github.com/isaac-sim/IsaacLab/blob/v2.2.0/source/isaaclab/isaaclab/envs/mdp/actions/joint_actions.py)
+一致。支持共享 `[min,max]`、每个 Policy 分量一对边界，或按具体关节名称正则匹配的字典。
+观测 clip 支持共享边界或逐分量边界。
+
+在 harness 模式中，STAND_UP 从模型的初始关节角度以 `3t²-2t³` 插值至默认角度。
+此阶段的吊带用有界支撑力和阻尼矩将骨盆维持在约 0.79 m 的直立姿态。
+进入 RL 的同一物理步清零所有物体的 `xfrc_applied`，此后仅显式手动推扰可以施加外力。
+RL 每 `lround(step_dt/0.002)` 个物理步推理一次，并在间隔内保持 q_des。
+step_dt 必须是 0.002 的整数倍。E_STOP 将 Kp 项清零，仅保留 `-Kd*dq` 的限幅阻尼。
+
+## 评测与校验
+
+评测仅包含 RL_WALK；每个物理步采样一次机身系 `[vx,vy,wz]` 与该步命令的误差，分别输出 RMSE。
+“峰值力矩饱和比例”指一个 RL 物理步内达到限幅的关节数 / 29，再对全程取最大值。
+推理计时只覆盖单次 CPU Session.Run，包含首次实际推理，P99 使用 nearest-rank。
+`--debug-ticks N` 打印前 N 次 RL 推理的仿真时刻、骨盆高度、倾斜角、机身系重力与角速度，
+以及相对关节角、原始动作和限幅后关节力矩的最大绝对值。诊断在当前推理步积分前记录，默认关闭。
+
+`verify_onnx_parity.py` 使用固定种子 20261203 生成 16 个 `[1,480]` float32 正态样本，
+将相同字节交给 Python ORT 和 `test_onnx_parity`，严格要求 `max_abs_diff < 1e-5`。
+支持 `--policy` 和 `--cpp-bin`；二进制交换文件无头，使用当前主机 IEEE float32 字节序，完成后自动删除。
+两侧均用 CPU EP、单线程、顺序执行并关闭线程忙等。
+
+额外的 `test_sim_contracts` 通过 CTest 运行，验证历史初始化/回绕/重置、term-major 和 clip/scale 顺序、
+配置维度及置换校验、名称优先级、动作正则 clip，以及非零 freejoint 地址、关节和执行器乱序、
+力矩限幅、yaw 解耦、线/角速度坐标系、摔倒阈值、显式 PD、原始 last_action、10 步推理间隔和纯阻尼急停。
+还检查 direct 重置时的实际姿态和速度，以及真实场景中 harness 的支撑高度、倾斜角和释放前后的外力。
+测试模型与 YAML 只写入临时目录，结束后自动清理。
+
+物理初值对齐后的三组 Day 1 原始日志保存在 `build/validation/standup_alignment/`。
