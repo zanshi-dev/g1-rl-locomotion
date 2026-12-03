@@ -1,0 +1,173 @@
+"""Isaac Lab v2.3 manager-based G1 locomotion environment."""
+
+import math
+
+import isaaclab.sim as sim
+import isaaclab.terrains as terrain
+from isaaclab.assets import AssetBaseCfg
+from isaaclab.envs import ManagerBasedRLEnvCfg, mdp as core
+from isaaclab.managers import (
+    CurriculumTermCfg, EventTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg,
+)
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns
+from isaaclab.sensors.ray_caster.patterns.patterns_cfg import PatternBaseCfg
+from isaaclab.terrains.height_field.hf_terrains import random_uniform_terrain
+from isaaclab.utils import configclass
+
+from g1_locomotion.assets.g1_explicit import G1_EXPLICIT_CFG
+from g1_locomotion.contracts import ACTION_SCALE, COMMAND_START, POLICY_JOINT_NAMES
+from g1_locomotion.mdp import curriculums, events, observations, rewards, terminations
+from g1_locomotion.mdp.observations import ObservationsCfg
+
+
+def graded_roughness(difficulty, cfg):
+    amplitude = 0.01 + 0.05 * difficulty
+    return random_uniform_terrain(difficulty, cfg.replace(noise_range=(-amplitude, amplitude)))
+
+
+_SLOPE = dict(slope_range=(0.0, math.tan(math.radians(18.0))), platform_width=2.0, border_width=0.25)
+_STAIRS = dict(step_height_range=(0.03, 0.14), step_width=0.31, platform_width=2.0, border_width=0.5)
+
+MIXED_TERRAIN = terrain.TerrainGeneratorCfg(
+    size=(8.0, 8.0), border_width=20.0, num_rows=10, num_cols=40,
+    horizontal_scale=0.1, vertical_scale=0.005, slope_threshold=0.75,
+    difficulty_range=(0.0, 1.0), curriculum=True, use_cache=False,
+    sub_terrains={
+        "flat": terrain.MeshPlaneTerrainCfg(proportion=0.15),
+        "rough": terrain.HfRandomUniformTerrainCfg(
+            function=graded_roughness, proportion=0.20, noise_range=(-0.01, 0.01),
+            noise_step=0.005, downsampled_scale=0.2, border_width=0.25,
+        ),
+        "up_slope": terrain.HfPyramidSlopedTerrainCfg(proportion=0.15, **_SLOPE),
+        "down_slope": terrain.HfInvertedPyramidSlopedTerrainCfg(proportion=0.15, **_SLOPE),
+        "up_stairs": terrain.MeshPyramidStairsTerrainCfg(proportion=0.175, **_STAIRS),
+        "down_stairs": terrain.MeshInvertedPyramidStairsTerrainCfg(proportion=0.175, **_STAIRS),
+    },
+)
+
+
+def foot_ray(name):
+    return RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/" + name, ray_alignment="world",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 2.0)),
+        pattern_cfg=patterns.GridPatternCfg(resolution=0.1, size=(0.0, 0.0)),
+        mesh_prim_paths=["/World/ground"],
+    )
+
+
+def feet_cfg():
+    return SceneEntityCfg("robot", body_names=list(observations.FOOT_NAMES), preserve_order=True)
+
+
+@configclass
+class LocomotionSceneCfg(InteractiveSceneCfg):
+    terrain = terrain.TerrainImporterCfg(
+        prim_path="/World/ground", terrain_type="generator", terrain_generator=MIXED_TERRAIN,
+        max_init_terrain_level=0, collision_group=-1,
+        physics_material=sim.RigidBodyMaterialCfg(
+            friction_combine_mode="multiply", restitution_combine_mode="multiply",
+            static_friction=1.0, dynamic_friction=1.0,
+        ),
+    )
+    robot = G1_EXPLICIT_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    height_scanner = RayCasterCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/pelvis", ray_alignment="yaw",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 2.0)),
+        pattern_cfg=PatternBaseCfg(func=observations.terrain_scan_pattern),
+        mesh_prim_paths=["/World/ground"],
+    )
+    left_foot_scan = foot_ray(observations.FOOT_NAMES[0])
+    right_foot_scan = foot_ray(observations.FOOT_NAMES[1])
+    contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True)
+    light = AssetBaseCfg(prim_path="/World/light", spawn=sim.DomeLightCfg(intensity=2000.0))
+
+
+@configclass
+class CommandsCfg:
+    base_velocity = curriculums.CurriculumVelocityCommandCfg(
+        asset_name="robot", resampling_time_range=(5.0, 10.0), rel_standing_envs=0.05, heading_command=False,
+        ranges=core.UniformVelocityCommandCfg.Ranges(
+            lin_vel_x=COMMAND_START[0], lin_vel_y=COMMAND_START[1], ang_vel_z=COMMAND_START[2],
+        ),
+    )
+
+
+@configclass
+class ActionsCfg:
+    JointPositionAction = core.JointPositionActionCfg(
+        asset_name="robot", joint_names=list(POLICY_JOINT_NAMES), preserve_order=True,
+        scale=ACTION_SCALE, use_default_offset=True,
+    )
+
+
+@configclass
+class EventsCfg:
+    payload = EventTermCfg(func=events.randomize_payload, mode="startup",
+                           params={"asset_cfg": SceneEntityCfg("robot", body_names=["pelvis"])})
+    friction = EventTermCfg(func=events.randomize_friction, mode="startup",
+                            params={"asset_cfg": SceneEntityCfg("robot")})
+    reset_base = EventTermCfg(func=core.reset_root_state_uniform, mode="reset",
+                              params={"pose_range": {}, "velocity_range": {}})
+    reset_robot_joints = EventTermCfg(func=core.reset_joints_by_scale, mode="reset",
+                                     params={"position_range": (1.0, 1.0), "velocity_range": (0.0, 0.0)})
+    reset_gains = EventTermCfg(func=events.randomize_pd_gains, mode="reset",
+                               params={"asset_cfg": SceneEntityCfg("robot")})
+    push = EventTermCfg(func=events.push_velocity, mode="interval", interval_range_s=(6.0, 10.0),
+                        params={"asset_cfg": SceneEntityCfg("robot")})
+
+
+@configclass
+class RewardsCfg:
+    track_lin_vel_xy = RewardTermCfg(func=rewards.track_lin_vel_xy, weight=1.5,
+                                     params={"std": 0.5, "command_name": "base_velocity"})
+    track_ang_vel_z = RewardTermCfg(func=rewards.track_ang_vel_z, weight=0.75,
+                                    params={"std": 0.5, "command_name": "base_velocity"})
+    alive = RewardTermCfg(func=core.is_alive, weight=0.15)
+    base_height = RewardTermCfg(func=rewards.base_height, weight=-10.0, params={"target_height": 0.78})
+    upright = RewardTermCfg(func=rewards.upright_penalty, weight=-5.0)
+    gait = RewardTermCfg(func=rewards.gait, weight=0.5,
+                         params={"period": 0.8, "duty_factor": 0.55, "command_name": "base_velocity"})
+    feet_clearance = RewardTermCfg(func=rewards.feet_clearance, weight=0.5,
+                                   params={"asset_cfg": feet_cfg(), "target_height": 0.10, "std": 0.05,
+                                           "command_name": "base_velocity"})
+    feet_slide = RewardTermCfg(func=rewards.feet_slide, weight=-0.2, params={"asset_cfg": feet_cfg()})
+    action_rate = RewardTermCfg(func=core.action_rate_l2, weight=-0.05)
+    energy = RewardTermCfg(func=rewards.energy, weight=-2e-5)
+    joint_limits = RewardTermCfg(func=core.joint_pos_limits, weight=-5.0)
+
+
+@configclass
+class TerminationsCfg:
+    time_out = TerminationTermCfg(func=core.time_out, time_out=True)
+    low_pelvis = TerminationTermCfg(func=terminations.low_pelvis, params={"minimum_height": 0.35})
+    excessive_tilt = TerminationTermCfg(func=terminations.excessive_tilt, params={"limit_angle": 1.05})
+
+
+@configclass
+class CurriculumCfg:
+    terrain_levels = CurriculumTermCfg(func=curriculums.terrain_levels, params={"command_name": "base_velocity"})
+    command_levels = CurriculumTermCfg(func=curriculums.command_levels, params={"command_name": "base_velocity"})
+
+
+@configclass
+class RoughEnvCfg(ManagerBasedRLEnvCfg):
+    scene: LocomotionSceneCfg = LocomotionSceneCfg(num_envs=4096, env_spacing=2.5)
+    commands: CommandsCfg = CommandsCfg()
+    actions: ActionsCfg = ActionsCfg()
+    observations: ObservationsCfg = ObservationsCfg()
+    events: EventsCfg = EventsCfg()
+    rewards: RewardsCfg = RewardsCfg()
+    terminations: TerminationsCfg = TerminationsCfg()
+    curriculum: CurriculumCfg = CurriculumCfg()
+
+    def __post_init__(self):
+        self.sim.dt = 0.002
+        self.decimation = 10
+        self.episode_length_s = 20.0
+        self.sim.render_interval = self.decimation
+        self.sim.physics_material = self.scene.terrain.physics_material
+        self.sim.physx.gpu_max_rigid_patch_count = 10 * 2**15
+        self.scene.contact_forces.update_period = self.sim.dt
+        for sensor in (self.scene.height_scanner, self.scene.left_foot_scan, self.scene.right_foot_scan):
+            sensor.update_period = self.sim.dt * self.decimation

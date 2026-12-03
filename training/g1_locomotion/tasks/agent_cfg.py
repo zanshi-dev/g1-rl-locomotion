@@ -1,0 +1,57 @@
+"""Serializable runner presets using the RSL-RL 3.0.1 config keys."""
+
+from dataclasses import asdict, dataclass, field
+
+from g1_locomotion.algos.estimator_actor_critic import ACTOR_DIMS
+
+
+def _policy_config():
+    return {
+        "class_name": "EstimatorActorCritic", "actor_hidden_dims": list(ACTOR_DIMS),
+        "critic_hidden_dims": [512, 256, 128], "activation": "elu", "init_noise_std": 1.0,
+        "noise_std_type": "log", "actor_obs_normalization": False, "critic_obs_normalization": True,
+    }
+
+
+def _algorithm_config():
+    return {
+        "class_name": "EstimatorPPO", "lambda_v": 1.0, "num_learning_epochs": 5, "num_mini_batches": 4,
+        "clip_param": 0.2, "gamma": 0.99, "lam": 0.95, "value_loss_coef": 1.0, "entropy_coef": 0.005,
+        "learning_rate": 1e-3, "max_grad_norm": 1.0, "use_clipped_value_loss": True,
+        "schedule": "adaptive", "desired_kl": 0.01, "symmetry_cfg": None, "rnd_cfg": None,
+    }
+
+
+@dataclass
+class FullAgentCfg:
+    seed: int = 42
+    num_steps_per_env: int = 24
+    max_iterations: int = 3000
+    save_interval: int = 100
+    logger: str = "tensorboard"
+    obs_groups: dict = field(default_factory=lambda: {"policy": ["policy"], "critic": ["critic"]})
+    policy: dict = field(default_factory=_policy_config)
+    algorithm: dict = field(default_factory=_algorithm_config)
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass
+class NoEstimatorAgentCfg(FullAgentCfg):
+    def __post_init__(self):
+        self.policy["class_name"] = "ActorCritic"
+        self.algorithm["class_name"] = "PPO"
+        self.algorithm.pop("lambda_v")
+
+
+@dataclass
+class SymmetricAgentCfg(FullAgentCfg):
+    def __post_init__(self):
+        self.algorithm["symmetry_cfg"] = {"use_mirror_loss": True, "mirror_loss_coeff": 0.1}
+
+
+@dataclass
+class FlatDebugAgentCfg(FullAgentCfg):
+    max_iterations: int = 20
+    save_interval: int = 10
