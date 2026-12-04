@@ -17,10 +17,13 @@ def policy_joints():
 
 
 def feet_contact(env):
-    # 以明确的左、右脚顺序输出。
+    # 环境初始化后传感器连杆顺序固定，避免每个奖励或观测重复匹配名称。
     sensor = env.scene["contact_forces"]
-    ids, _ = sensor.find_bodies(list(FOOT_NAMES), preserve_order=True)
-    return (sensor.data.net_forces_w[:, ids].norm(dim=-1) > 1.0).float()
+    if not hasattr(env, "g1_foot_contact_ids"):
+        ids, _ = sensor.find_bodies(list(FOOT_NAMES), preserve_order=True)
+        env.g1_foot_contact_ids = torch.as_tensor(ids, device=env.device, dtype=torch.long)
+    forces = sensor.data.net_forces_w.index_select(1, env.g1_foot_contact_ids)
+    return (forces.square().sum(dim=-1) > 1.0).float()
 
 
 def pelvis_height_over_ground(env):

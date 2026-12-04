@@ -53,8 +53,11 @@ def load_cpu_policy(checkpoint):
     if cfg is None:
         cfg = _infer_export_config(weights)
     policy_class = {"ActorCritic": ActorCritic, "EstimatorActorCritic": EstimatorActorCritic}[cfg["policy_class"]]
-    obs = {"policy": torch.zeros(1, POLICY_DIM), "critic": torch.zeros(1, cfg["critic_dim"])}
-    policy = policy_class(obs, _obs_groups(), JOINT_DIM, **cfg["policy_kwargs"])
+    groups = cfg.get("obs_groups", _obs_groups())
+    obs = {"policy": torch.zeros(1, POLICY_DIM)}
+    if groups["critic"] == ["critic"]:
+        obs["critic"] = torch.zeros(1, cfg["critic_dim"])
+    policy = policy_class(obs, groups, JOINT_DIM, **cfg["policy_kwargs"])
     policy.load_state_dict(weights)
     return policy.eval()
 

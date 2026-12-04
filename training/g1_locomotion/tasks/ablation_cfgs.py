@@ -1,8 +1,16 @@
-"""Environment-side ablations with identical observation and action contracts."""
+"""Environment ablations that share the actor observation and action contracts."""
 
 from isaaclab.utils import configclass
 
 from .rough_env_cfg import RoughEnvCfg
+
+
+@configclass
+class SymmetricEnvCfg(RoughEnvCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.observations.critic = None
+        self.observations.estimator_gt = None
 
 
 @configclass
@@ -13,6 +21,7 @@ class NoDREnvCfg(RoughEnvCfg):
         self.events.friction = None
         self.events.reset_gains = None
         self.events.push = None
+        self.events.reset_robot_joints.params["position_range"] = (1.0, 1.0)
 
 
 @configclass

@@ -2,9 +2,11 @@
 
 import torch
 from isaaclab.managers import SceneEntityCfg
-from isaaclab.utils.math import quat_apply
+from isaaclab.utils.math import quat_apply_yaw
 
 from g1_locomotion.contracts import DR_NOMINAL
+
+PD_GAIN_SCALE_RANGE = (0.85, 1.15)
 
 
 def dr_parameters(env):
@@ -15,6 +17,7 @@ def dr_parameters(env):
 
 
 def randomize_payload(env, env_ids, asset_cfg: SceneEntityCfg):
+    """Sample per-environment mass and CoM once at startup using PhysX CPU buffers."""
     asset = env.scene[asset_cfg.name]
     ids = torch.arange(env.num_envs, device="cpu") if env_ids is None else env_ids.cpu()
     (pelvis,) = asset_cfg.body_ids
@@ -39,6 +42,7 @@ def randomize_payload(env, env_ids, asset_cfg: SceneEntityCfg):
 
 
 def randomize_friction(env, env_ids, asset_cfg: SceneEntityCfg):
+    """Sample effective ground-contact friction once at startup using PhysX CPU buffers."""
     asset = env.scene[asset_cfg.name]
     ids = torch.arange(env.num_envs, device="cpu") if env_ids is None else env_ids.cpu()
     # 每个 env 使用同一摩擦值覆盖全部碰撞形状，缓存值即生效值。
@@ -55,13 +59,14 @@ def randomize_friction(env, env_ids, asset_cfg: SceneEntityCfg):
 def randomize_pd_gains(env, env_ids, asset_cfg: SceneEntityCfg):
     asset = env.scene[asset_cfg.name]
     ids = torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids
-    gains = torch.empty(len(ids), 2, device=env.device).uniform_(0.85, 1.15)
+    gains = torch.empty(len(ids), 2, device=env.device).uniform_(*PD_GAIN_SCALE_RANGE)
     # 显式 PD 读取 actuator 自己的张量，不能写 PhysX 的位置伺服。
     # 以名义值为基准，避免各次 reset 的 gain 随机化累乘。
     for actuator in asset.actuators.values():
         joints = actuator.joint_indices
-        actuator.stiffness[ids] = asset.data.default_joint_stiffness[ids][:, joints] * gains[:, :1]
-        actuator.damping[ids] = asset.data.default_joint_damping[ids][:, joints] * gains[:, 1:]
+        rows = ids if isinstance(joints, slice) else ids[:, None]
+        actuator.stiffness[ids] = asset.data.default_joint_stiffness[rows, joints] * gains[:, :1]
+        actuator.damping[ids] = asset.data.default_joint_damping[rows, joints] * gains[:, 1:]
     cache = dr_parameters(env)
     cache[ids, 5:7] = gains
     cache[ids, 7:10] = 0.0
@@ -70,8 +75,10 @@ def randomize_pd_gains(env, env_ids, asset_cfg: SceneEntityCfg):
 def push_velocity(env, env_ids, asset_cfg: SceneEntityCfg):
     asset = env.scene[asset_cfg.name]
     ids = torch.arange(env.num_envs, device=env.device) if env_ids is None else env_ids
-    body_delta = torch.empty(len(ids), 3, device=env.device).uniform_(-0.5, 0.5)
+    body_delta = torch.zeros(len(ids), 3, device=env.device)
+    body_delta[:, :2].uniform_(-0.5, 0.5)
     velocity = asset.data.root_vel_w[ids].clone()
-    velocity[:, :3] += quat_apply(asset.data.root_quat_w[ids], body_delta)
+    # 只用 yaw 将推扰转到世界水平面，骨盆俯仰和侧倾不会注入竖直速度。
+    velocity[:, :3] += quat_apply_yaw(asset.data.root_quat_w[ids], body_delta)
     asset.write_root_velocity_to_sim(velocity, env_ids=ids)
     dr_parameters(env)[ids, 7:10] = body_delta

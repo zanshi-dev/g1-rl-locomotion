@@ -14,12 +14,8 @@ from .estimator_ppo import EstimatorPPO
 class EstimatorRunner(OnPolicyRunner):
     def _construct_algorithm(self, obs):
         groups = self.cfg["obs_groups"]
-        if groups["policy"] != ["policy"] or groups["critic"] != ["critic"]:
-            raise ValueError("Actor and critic groups must be isolated")
-        dims = {"policy": POLICY_DIM, "critic": CRITIC_DIM, "estimator_gt": ESTIMATOR_GT_DIM}
-        for group, width in dims.items():
-            if obs[group].ndim != 2 or obs[group].shape[-1] != width:
-                raise ValueError(f"Expected {group} [num_envs,{width}], got {obs[group].shape}")
+        if groups["policy"] != ["policy"] or groups["critic"] not in (["critic"], ["policy"]):
+            raise ValueError("Expected actor policy observations and a single policy or critic group for value estimation")
         if self.env.num_actions != JOINT_DIM:
             raise ValueError(f"Expected {JOINT_DIM} actions")
         policy_cfg = deepcopy(self.policy_cfg)
@@ -30,18 +26,23 @@ class EstimatorRunner(OnPolicyRunner):
         algorithm_type = {"PPO": PPO, "EstimatorPPO": EstimatorPPO}[algorithm_name]
         if (policy_type is EstimatorActorCritic) != (algorithm_type is EstimatorPPO):
             raise ValueError("EstimatorActorCritic and EstimatorPPO must be enabled together")
-        if algorithm_cfg["symmetry_cfg"] is not None:
-            # 镜像损失只读取 policy，不对 critic 特权输入或监督目标做增广。
-            algorithm_cfg["symmetry_cfg"] = {
-                **algorithm_cfg["symmetry_cfg"],
-                "data_augmentation_func": None,
-                "use_data_augmentation": False,
-            }
+        critic_group = groups["critic"][0]
+        dims = {"policy": POLICY_DIM}
+        if critic_group == "critic":
+            dims["critic"] = CRITIC_DIM
+        if policy_type is EstimatorActorCritic:
+            if critic_group != "critic":
+                raise ValueError("EstimatorActorCritic requires the privileged critic group")
+            dims["estimator_gt"] = ESTIMATOR_GT_DIM
+        for group, width in dims.items():
+            value = obs.get(group)
+            if value is None or value.ndim != 2 or value.shape[-1] != width:
+                raise ValueError(f"Expected {group} [num_envs,{width}]")
         policy = policy_type(obs, groups, self.env.num_actions, **policy_cfg)
         alg = algorithm_type(policy, device=self.device, multi_gpu_cfg=self.multi_gpu_cfg, **algorithm_cfg)
         alg.init_storage("rl", self.env.num_envs, self.num_steps_per_env, obs, [self.env.num_actions])
         self.export_config = {"policy_class": policy_name, "policy_kwargs": policy_cfg,
-                              "critic_dim": int(obs["critic"].shape[-1])}
+                              "critic_dim": dims[critic_group], "obs_groups": deepcopy(groups)}
         return alg
 
     def save(self, path, infos=None):

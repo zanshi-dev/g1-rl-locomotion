@@ -5,7 +5,7 @@ import gymnasium as gym
 TASKS = {
     "Full": ("rough_env_cfg:RoughEnvCfg", "FullAgentCfg"),
     "NoEstimator": ("rough_env_cfg:RoughEnvCfg", "NoEstimatorAgentCfg"),
-    "Symmetric": ("rough_env_cfg:RoughEnvCfg", "SymmetricAgentCfg"),
+    "Symmetric": ("ablation_cfgs:SymmetricEnvCfg", "SymmetricAgentCfg"),
     "NoDR": ("ablation_cfgs:NoDREnvCfg", "FullAgentCfg"),
     "NoClearance": ("ablation_cfgs:NoClearanceEnvCfg", "FullAgentCfg"),
     "FlatDebug": ("ablation_cfgs:FlatDebugEnvCfg", "FlatDebugAgentCfg"),

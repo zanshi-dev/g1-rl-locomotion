@@ -18,7 +18,7 @@ def _algorithm_config():
         "class_name": "EstimatorPPO", "lambda_v": 1.0, "num_learning_epochs": 5, "num_mini_batches": 4,
         "clip_param": 0.2, "gamma": 0.99, "lam": 0.95, "value_loss_coef": 1.0, "entropy_coef": 0.005,
         "learning_rate": 1e-3, "max_grad_norm": 1.0, "use_clipped_value_loss": True,
-        "schedule": "adaptive", "desired_kl": 0.01, "symmetry_cfg": None, "rnd_cfg": None,
+        "schedule": "adaptive", "desired_kl": 0.01, "rnd_cfg": None,
     }
 
 
@@ -46,9 +46,11 @@ class NoEstimatorAgentCfg(FullAgentCfg):
 
 
 @dataclass
-class SymmetricAgentCfg(FullAgentCfg):
+class SymmetricAgentCfg(NoEstimatorAgentCfg):
     def __post_init__(self):
-        self.algorithm["symmetry_cfg"] = {"use_mirror_loss": True, "mirror_loss_coeff": 0.1}
+        super().__post_init__()
+        # 以 NoEstimator 为对照，只切换 Critic 的输入。
+        self.obs_groups["critic"] = ["policy"]
 
 
 @dataclass

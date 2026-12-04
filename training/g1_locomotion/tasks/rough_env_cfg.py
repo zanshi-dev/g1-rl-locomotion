@@ -2,6 +2,8 @@
 
 import math
 
+import numpy as np
+import trimesh
 import isaaclab.sim as sim
 import isaaclab.terrains as terrain
 from isaaclab.assets import AssetBaseCfg
@@ -13,6 +15,7 @@ from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns
 from isaaclab.sensors.ray_caster.patterns.patterns_cfg import PatternBaseCfg
 from isaaclab.terrains.height_field.hf_terrains import random_uniform_terrain
+from isaaclab.terrains.sub_terrain_cfg import SubTerrainBaseCfg
 from isaaclab.utils import configclass
 
 from g1_locomotion.assets.g1_explicit import G1_EXPLICIT_CFG
@@ -26,11 +29,49 @@ def graded_roughness(difficulty, cfg):
     return random_uniform_terrain(difficulty, cfg.replace(noise_range=(-amplitude, amplitude)))
 
 
-_SLOPE = dict(slope_range=(0.0, math.tan(math.radians(18.0))), platform_width=2.0, border_width=0.25)
+def pyramid_ramp(difficulty, cfg):
+    length, width = cfg.size
+    half_platform = cfg.platform_width / 2.0
+    cx, cy = length / 2.0, width / 2.0
+    border = cfg.border_width
+    run = min(cx, cy) - half_platform - border
+    if run <= 0.0:
+        raise ValueError("Ramp platform and border must fit inside the tile")
+    low, high = cfg.slope_range
+    z = (low + difficulty * (high - low)) * run * (-1.0 if cfg.inverted else 1.0)
+
+    def rectangle(x0, y0, x1, y1, height):
+        return [(x0, y0, height), (x1, y0, height), (x1, y1, height), (x0, y1, height)]
+
+    # 三个矩形环构成平边、四面斜坡和平顶。最短坡面用 rise/run 控制倾角。
+    vertices = (
+        rectangle(0.0, 0.0, length, width, 0.0)
+        + rectangle(border, border, length - border, width - border, 0.0)
+        + rectangle(cx - half_platform, cy - half_platform, cx + half_platform, cy + half_platform, z)
+    )
+    faces = []
+    for ring in (0, 4):
+        for side in range(4):
+            a, b = ring + side, ring + (side + 1) % 4
+            faces.extend(((a, b, b + 4), (a, b + 4, a + 4)))
+    faces.extend(((8, 9, 10), (8, 10, 11)))
+    return [trimesh.Trimesh(vertices=vertices, faces=faces, process=False)], np.array((cx, cy, z))
+
+
+@configclass
+class PyramidRampTerrainCfg(SubTerrainBaseCfg):
+    function = pyramid_ramp
+    slope_range: tuple[float, float] = (0.0, math.tan(math.radians(18.0)))
+    platform_width: float = 2.0
+    border_width: float = 0.25
+    inverted: bool = False
+
+
 _STAIRS = dict(step_height_range=(0.03, 0.14), step_width=0.31, platform_width=2.0, border_width=0.5)
 
 MIXED_TERRAIN = terrain.TerrainGeneratorCfg(
-    size=(8.0, 8.0), border_width=20.0, num_rows=10, num_cols=40,
+    # 20 列可保留四大地形类别的占比，地块数由 400 减半到 200。
+    size=(8.0, 8.0), border_width=20.0, num_rows=10, num_cols=20,
     horizontal_scale=0.1, vertical_scale=0.005, slope_threshold=0.75,
     difficulty_range=(0.0, 1.0), curriculum=True, use_cache=False,
     sub_terrains={
@@ -39,10 +80,10 @@ MIXED_TERRAIN = terrain.TerrainGeneratorCfg(
             function=graded_roughness, proportion=0.20, noise_range=(-0.01, 0.01),
             noise_step=0.005, downsampled_scale=0.2, border_width=0.25,
         ),
-        "up_slope": terrain.HfPyramidSlopedTerrainCfg(proportion=0.15, **_SLOPE),
-        "down_slope": terrain.HfInvertedPyramidSlopedTerrainCfg(proportion=0.15, **_SLOPE),
-        "up_stairs": terrain.MeshPyramidStairsTerrainCfg(proportion=0.175, **_STAIRS),
-        "down_stairs": terrain.MeshInvertedPyramidStairsTerrainCfg(proportion=0.175, **_STAIRS),
+        "up_slope": PyramidRampTerrainCfg(proportion=0.15),
+        "down_slope": PyramidRampTerrainCfg(proportion=0.15, inverted=True),
+        "up_stairs": terrain.MeshPyramidStairsTerrainCfg(proportion=0.15, **_STAIRS),
+        "down_stairs": terrain.MeshInvertedPyramidStairsTerrainCfg(proportion=0.20, **_STAIRS),
     },
 )
 
@@ -79,7 +120,7 @@ class LocomotionSceneCfg(InteractiveSceneCfg):
     )
     left_foot_scan = foot_ray(observations.FOOT_NAMES[0])
     right_foot_scan = foot_ray(observations.FOOT_NAMES[1])
-    contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True)
+    contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*")
     light = AssetBaseCfg(prim_path="/World/light", spawn=sim.DomeLightCfg(intensity=2000.0))
 
 
@@ -103,14 +144,16 @@ class ActionsCfg:
 
 @configclass
 class EventsCfg:
+    # PhysX 质量/惯量/CoM 和材质缓冲在 CPU 上，只允许在启动时写入。
     payload = EventTermCfg(func=events.randomize_payload, mode="startup",
                            params={"asset_cfg": SceneEntityCfg("robot", body_names=["pelvis"])})
     friction = EventTermCfg(func=events.randomize_friction, mode="startup",
                             params={"asset_cfg": SceneEntityCfg("robot")})
     reset_base = EventTermCfg(func=core.reset_root_state_uniform, mode="reset",
-                              params={"pose_range": {}, "velocity_range": {}})
+                              params={"pose_range": {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "yaw": (-3.14, 3.14)},
+                                      "velocity_range": {}})
     reset_robot_joints = EventTermCfg(func=core.reset_joints_by_scale, mode="reset",
-                                     params={"position_range": (1.0, 1.0), "velocity_range": (0.0, 0.0)})
+                                     params={"position_range": (0.9, 1.1), "velocity_range": (0.0, 0.0)})
     reset_gains = EventTermCfg(func=events.randomize_pd_gains, mode="reset",
                                params={"asset_cfg": SceneEntityCfg("robot")})
     push = EventTermCfg(func=events.push_velocity, mode="interval", interval_range_s=(6.0, 10.0),
@@ -135,6 +178,27 @@ class RewardsCfg:
     action_rate = RewardTermCfg(func=core.action_rate_l2, weight=-0.05)
     energy = RewardTermCfg(func=rewards.energy, weight=-2e-5)
     joint_limits = RewardTermCfg(func=core.joint_pos_limits, weight=-5.0)
+    joint_deviation_arms = RewardTermCfg(
+        func=core.joint_deviation_l1, weight=-0.1,
+        params={"asset_cfg": SceneEntityCfg(
+            "robot", joint_names=[r"(?:left|right)_(?:shoulder_.*|elbow|wrist_.*)_joint"],
+        )},
+    )
+    joint_deviation_waists = RewardTermCfg(
+        func=core.joint_deviation_l1, weight=-1.0,
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[r"waist_.*_joint"])},
+    )
+    # 保留 hip pitch、膝和踝的抬腿自由度。
+    joint_deviation_hip_roll_yaw = RewardTermCfg(
+        func=core.joint_deviation_l1, weight=-1.0,
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=[r"(?:left|right)_hip_(?:roll|yaw)_joint"])},
+    )
+    undesired_contacts = RewardTermCfg(
+        func=core.undesired_contacts, weight=-1.0,
+        params={"threshold": 1.0, "sensor_cfg": SceneEntityCfg(
+            "contact_forces", body_names=[r"(?!(?:left|right)_(?:foot|ankle)(?:_|$)).+"],
+        )},
+    )
 
 
 @configclass
@@ -162,12 +226,15 @@ class RoughEnvCfg(ManagerBasedRLEnvCfg):
     curriculum: CurriculumCfg = CurriculumCfg()
 
     def __post_init__(self):
-        self.sim.dt = 0.002
-        self.decimation = 10
+        self.sim.dt = 0.005
+        self.decimation = 4
         self.episode_length_s = 20.0
         self.sim.render_interval = self.decimation
         self.sim.physics_material = self.scene.terrain.physics_material
         self.sim.physx.gpu_max_rigid_patch_count = 10 * 2**15
         self.scene.contact_forces.update_period = self.sim.dt
+        # 保留一整帧 RL 的接触历史，捕获任意物理子步的非足部触地。
+        self.scene.contact_forces.history_length = self.decimation
+        rl_dt = self.sim.dt * self.decimation
         for sensor in (self.scene.height_scanner, self.scene.left_foot_scan, self.scene.right_foot_scan):
-            sensor.update_period = self.sim.dt * self.decimation
+            sensor.update_period = rl_dt

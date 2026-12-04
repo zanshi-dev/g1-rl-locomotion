@@ -1,7 +1,6 @@
 """Feedforward RSL-RL 3.0.1 PPO with same-tick velocity supervision."""
 
 import torch
-from torch.nn import functional as F
 from rsl_rl.algorithms import PPO
 
 
@@ -11,10 +10,8 @@ class EstimatorPPO(PPO):
         self.lambda_v = float(lambda_v)
         if self.lambda_v < 0:
             raise ValueError("lambda_v must be nonnegative")
-        if policy.is_recurrent or self.rnd is not None:
-            raise ValueError("EstimatorPPO supports feedforward PPO without RND")
-        if self.symmetry and self.symmetry["use_data_augmentation"]:
-            raise ValueError("Use mirror loss for EstimatorPPO symmetry")
+        if policy.is_recurrent or self.rnd is not None or self.symmetry is not None:
+            raise ValueError("EstimatorPPO supports feedforward PPO without RND or mirror augmentation")
 
     @torch.no_grad()
     def _adapt_learning_rate(self, mean, std, old_mean, old_std):
@@ -38,7 +35,7 @@ class EstimatorPPO(PPO):
             group["lr"] = self.learning_rate
 
     def update(self):
-        totals = torch.zeros(8, device=self.device)
+        totals = torch.zeros(7, device=self.device)
         count = 0
         batches = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for obs, actions, old_values, advantages, returns, old_log_prob, old_mean, old_std, _, _ in batches:
@@ -69,14 +66,6 @@ class EstimatorPPO(PPO):
             loss = surrogate + self.value_loss_coef * value_loss - self.entropy_coef * entropy
             loss = loss + self.lambda_v * vel_mse
 
-            mirror_loss = loss.new_zeros(())
-            if self.symmetry and self.symmetry["use_mirror_loss"]:
-                from .symmetry import mirror_actions, mirror_policy
-
-                mirror_obs = {"policy": mirror_policy(obs["policy"])}
-                mirror_loss = F.mse_loss(self.policy.act_inference(mirror_obs), mirror_actions(mean.detach()))
-                loss = loss + self.symmetry["mirror_loss_coeff"] * mirror_loss
-
             self.optimizer.zero_grad()
             loss.backward()
             if self.is_multi_gpu:
@@ -84,8 +73,7 @@ class EstimatorPPO(PPO):
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
             self.optimizer.step()
 
-            totals += torch.cat((torch.stack((value_loss, surrogate, entropy, vel_mse, mirror_loss)),
-                                 mse_xyz)).detach()
+            totals += torch.cat((torch.stack((value_loss, surrogate, entropy, vel_mse)), mse_xyz)).detach()
             count += 1
 
         self.storage.clear()
@@ -94,12 +82,9 @@ class EstimatorPPO(PPO):
         if self.is_multi_gpu:
             torch.distributed.all_reduce(totals)
             count *= self.gpu_world_size
-        value, surrogate, entropy, mse, mirror, x, y, z = (totals / count).tolist()
-        metrics = {
+        value, surrogate, entropy, mse, x, y, z = (totals / count).tolist()
+        return {
             "value_function": value, "surrogate": surrogate, "entropy": entropy,
             "estimator_vel_mse": mse, "vel_est_rmse_x": x**0.5,
             "vel_est_rmse_y": y**0.5, "vel_est_rmse_z": z**0.5,
         }
-        if self.symmetry:
-            metrics["symmetry"] = mirror
-        return metrics
