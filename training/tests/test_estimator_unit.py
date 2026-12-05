@@ -1,6 +1,7 @@
 """CPU tests for the actor boundary, estimator PPO and deployable ONNX."""
 
 import ast
+from copy import deepcopy
 from pathlib import Path
 import re
 import subprocess
@@ -17,7 +18,7 @@ from tensordict import TensorDict
 from g1_locomotion.algos.estimator_actor_critic import EstimatorActorCritic, latest_frames
 from g1_locomotion.algos.estimator_runner import EstimatorRunner
 from g1_locomotion.contracts import (
-    COMMAND_AXES, COMMAND_MAX, CRITIC_DIM, DR_NOMINAL, HISTORY, JOINT_DIM, LATEST_DIM,
+    COMMAND_AXES, COMMAND_MAX, COMMAND_START, CRITIC_DIM, DR_NOMINAL, HISTORY, JOINT_DIM, LATEST_DIM,
     POLICY_DIM, POLICY_JOINT_NAMES, POLICY_TERMS, SDK_JOINT_NAMES,
 )
 from g1_locomotion.tasks import TASKS
@@ -174,22 +175,143 @@ def test_reset_ranges_and_env_ablations():
     }
     assert event_params("reset_robot_joints")["position_range"] == (0.9, 1.1)
 
+    events = NS(
+        payload=object(), friction=object(), reset_gains=object(), push=object(),
+        reset_base=NS(params=event_params("reset_base")),
+        reset_robot_joints=NS(params=event_params("reset_robot_joints")),
+    )
+
     class RoughEnvCfg:
         def __post_init__(self):
-            self.observations = NS(policy=object(), critic=object(), estimator_gt=object())
-            self.events = NS(reset_robot_joints=NS(params=event_params("reset_robot_joints")))
+            self.observations = NS(policy=NS(enable_corruption=True), critic="critic", estimator_gt="gt")
+            self.events = deepcopy(events)
+            self.scene = NS(robot=NS(actuators={name: NS(min_delay=0, max_delay=2) for name in range(4)}),
+                            left_foot_scan="left_scan", right_foot_scan="right_scan", terrain="rough")
+            self.rewards = NS(feet_clearance="clearance", gait="gait")
+            self.commands = NS(base_velocity=COMMAND_START)
+            self.curriculum = NS(terrain_levels=True, cmd_level_xy=True, cmd_level_yaw=True)
+            self.actions, self.terminations = "joint_position", "fall_or_timeout"
 
+    # NoEstimator 直接复用 Full 的环境入口，其他变体在同一父配置上执行实际 overrides。
     ns = {"configclass": lambda cls: cls, "RoughEnvCfg": RoughEnvCfg}
-    classes = [class_cfg(ABLATION_CFG, name) for name in ("SymmetricEnvCfg", "NoDREnvCfg")]
+    classes = [class_cfg(ABLATION_CFG, name) for name in ("SymmetricEnvCfg", "NoDREnvCfg", "NoClearanceEnvCfg")]
     exec(compile(ast.Module(body=classes, type_ignores=[]), str(ABLATION_CFG), "exec"), ns)
-    symmetric = ns["SymmetricEnvCfg"]()
-    symmetric.__post_init__()
-    assert symmetric.observations.policy is not None
-    assert symmetric.observations.critic is symmetric.observations.estimator_gt is None
-    assert symmetric.events.reset_robot_joints.params["position_range"] == (0.9, 1.1)
-    no_dr = ns["NoDREnvCfg"]()
-    no_dr.__post_init__()
-    assert no_dr.events.reset_robot_joints.params["position_range"] == (1.0, 1.0)
+    full = RoughEnvCfg()
+    full.__post_init__()
+    assert TASKS["NoEstimator"][0] == TASKS["Full"][0]
+    for task, expected_changes in {
+        "Symmetric": {"observations.critic": None, "observations.estimator_gt": None},
+        "NoDR": {"events.payload": None, "events.friction": None, "events.reset_gains": None, "events.push": None,
+                 "observations.policy.enable_corruption": False,
+                 **{f"scene.robot.actuators.{name}.max_delay": 0 for name in range(4)}},
+        "NoClearance": {"rewards.feet_clearance": None, "scene.left_foot_scan": None, "scene.right_foot_scan": None},
+    }.items():
+        variant = ns[TASKS[task][0].split(":")[1]]()
+        variant.__post_init__()
+
+        def flatten(value, prefix=""):
+            if isinstance(value, NS):
+                value = vars(value)
+            if isinstance(value, dict):
+                return {path: child for name, item in value.items()
+                        for path, child in flatten(item, f"{prefix}{name}.").items()}
+            return {prefix[:-1]: value if type(value) is not object else "enabled"}
+
+        original, changed = flatten(vars(full)), flatten(vars(variant))
+        assert original.keys() == changed.keys()
+        assert {k: v for k, v in changed.items() if v != original[k]} == expected_changes
+        assert variant.events.reset_base.params == full.events.reset_base.params
+        assert variant.events.reset_robot_joints.params == full.events.reset_robot_joints.params
+        if task == "NoDR":
+            assert not variant.observations.policy.enable_corruption
+            assert all((cfg.min_delay, cfg.max_delay) == (0, 0) for cfg in variant.scene.robot.actuators.values())
+
+    full_agent = FullAgentCfg().to_dict()
+    no_estimator = deepcopy(full_agent)
+    no_estimator["policy"]["class_name"] = "ActorCritic"
+    no_estimator["algorithm"]["class_name"] = "PPO"
+    del no_estimator["algorithm"]["lambda_v"]
+    assert NoEstimatorAgentCfg().to_dict() == no_estimator
+    assert SymmetricAgentCfg().to_dict() == {**no_estimator, "obs_groups": {"policy": ["policy"], "critic": ["policy"]}}
+    assert all(TASKS[task][1] == TASKS["Full"][1] for task in ("NoDR", "NoClearance"))
+
+
+@pytest.fixture
+def curriculum():
+    path = ROOT / "g1_locomotion/mdp/curriculums.py"
+    funcs = [node for node in ast.parse(path.read_text()).body if isinstance(node, ast.FunctionDef)]
+    ns = {"torch": torch, "COMMAND_AXES": COMMAND_AXES, "COMMAND_START": COMMAND_START}
+    exec(compile(ast.Module(body=funcs, type_ignores=[]), str(path), "exec"), ns)
+    return NS(**ns)
+
+
+def tracking_rewards(elapsed, xy, yaw):
+    weights = {"track_lin_vel_xy": 1.5, "track_ang_vel_z": 0.75}
+    scores = {"track_lin_vel_xy": xy, "track_ang_vel_z": yaw}
+    return NS(get_term_cfg=lambda name: NS(weight=weights[name]),
+              _episode_sums={name: elapsed * weight * scores[name] for name, weight in weights.items()})
+
+
+def test_terrain_levels_uses_whole_episode_path_and_actual_fall(curriculum):
+    # 站桩末帧才接到指令、往返净位移为零、长程后摔倒、指令距离不足。
+    steps = torch.tensor([750, 1000, 1000, 1000, 500])
+    changes = {}
+    robot_data = NS()
+
+    class Scene(dict):
+        pass
+
+    scene = Scene(robot=NS(data=robot_data))
+    scene.terrain = NS(terrain_levels=torch.zeros(5),
+                       update_env_origins=lambda ids, up, down: changes.update(ids=ids, up=up, down=down))
+    env = NS(scene=scene, episode_length_buf=steps, step_dt=0.02, command_manager=NS(),
+             cfg=NS(curriculum=NS(terrain_levels=True)),
+             termination_manager=NS(terminated=torch.tensor([False, False, True, False, False])),
+             reward_manager=tracking_rewards(steps * 0.02, 0.90, 0.9))
+    rewards_path = ROOT / "g1_locomotion/mdp/rewards.py"
+    term = next(node for node in ast.parse(rewards_path.read_text()).body
+                if isinstance(node, ast.FunctionDef) and node.name == "track_lin_vel_xy")
+    ns = {"torch": torch, "accumulate_terrain_progress": curriculum.accumulate_terrain_progress}
+    exec(compile(ast.Module(body=[term], type_ignores=[]), str(rewards_path), "exec"), ns)
+    for tick in range(1000):
+        direction = 1 if tick < 500 else -1
+        velocity = torch.tensor([[0.0, 0], [direction * 0.25, 0], [0.25, 0], [0.25, 0], [0.1, 0]])
+        command = torch.tensor([[0.3 if tick == 749 else 0.0, 0], [0.25, 0], [0.25, 0], [0.075, 0], [0.1, 0]])
+        active = (steps > tick)[:, None]
+        robot_data.root_lin_vel_b = velocity * active
+        env.command_manager.get_command = lambda _, cmd=command * active: cmd
+        ns["track_lin_vel_xy"](env, 0.5, "base_velocity")
+    torch.testing.assert_close(env.ep_path_len, torch.tensor([0.0, 5.0, 5.0, 5.0, 1.0]), atol=1e-4, rtol=0)
+    torch.testing.assert_close(env.ep_cmd_dist, torch.tensor([0.006, 5.0, 5.0, 1.5, 1.0]), atol=1e-4, rtol=0)
+    ids = torch.arange(4)
+    curriculum.terrain_levels(env, ids)
+    assert torch.equal(changes["ids"], ids)
+    assert changes["up"].tolist() == [False, True, False, False]
+    assert changes["down"].tolist() == [False, False, True, False]
+    assert env.ep_path_len[:4].count_nonzero() == env.ep_cmd_dist[:4].count_nonzero() == 0
+    torch.testing.assert_close(env.ep_cmd_dist[4], torch.tensor(1.0), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("xy,yaw,want", [(0.8, 0.62, (1, 0)), (0.76, 0.67, (0, 1))])
+def test_command_curriculum_accumulates_async_resets_independently(curriculum, xy, yaw, want):
+    registration = class_cfg(ROUGH_CFG, "CurriculumCfg")
+    assert {node.targets[0].id for node in registration.body} == {"terrain_levels", "cmd_level_xy", "cmd_level_yaw"}
+    steps = torch.full((400,), 500)  # 恰好等于半回合，也必须累计。
+    ranges = NS(**dict(zip(COMMAND_AXES, COMMAND_START)))
+    term = NS(cfg=NS(ranges=ranges, limit_ranges=NS(**dict(zip(COMMAND_AXES, COMMAND_MAX)))))
+    env = NS(command_manager=NS(get_term=lambda _: term), episode_length_buf=steps, step_dt=0.02,
+             max_episode_length_s=20.0, max_episode_length=1000,
+             reward_manager=tracking_rewards(steps * 0.02, xy, yaw))
+    for batch in range(100):
+        env.common_step_counter = 500 + batch
+        ids = torch.arange(4 * batch, 4 * (batch + 1))
+        levels = (curriculum.cmd_level_xy(env, ids, "base_velocity"),
+                  curriculum.cmd_level_yaw(env, ids, "base_velocity"))
+        assert levels == ((0, 0) if batch < 63 else want)
+    assert env.g1_command_last_check == 563
+    assert env.g1_command_stats[2].item() == 144
+    assert ranges.lin_vel_x == pytest.approx((-0.35, 0.57) if want[0] else COMMAND_START[0])
+    assert ranges.ang_vel_z == pytest.approx((-0.55, 0.55) if want[1] else COMMAND_START[2])
 
 
 def test_push_velocity_is_horizontal_and_cache_matches():

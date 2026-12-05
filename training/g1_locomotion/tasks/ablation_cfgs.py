@@ -21,7 +21,10 @@ class NoDREnvCfg(RoughEnvCfg):
         self.events.friction = None
         self.events.reset_gains = None
         self.events.push = None
-        self.events.reset_robot_joints.params["position_range"] = (1.0, 1.0)
+        self.observations.policy.enable_corruption = False
+        for actuator in self.scene.robot.actuators.values():
+            actuator.min_delay = 0
+            actuator.max_delay = 0
 
 
 @configclass
@@ -42,4 +45,5 @@ class FlatDebugEnvCfg(NoDREnvCfg):
         self.scene.terrain.terrain_generator = None
         self.scene.terrain.max_init_terrain_level = None
         self.curriculum.terrain_levels = None
-        self.curriculum.command_levels = None
+        self.curriculum.cmd_level_xy = None
+        self.curriculum.cmd_level_yaw = None

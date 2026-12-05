@@ -120,7 +120,7 @@ ctrl[act_id[s]] = tau[s]
 
 在 harness 模式中，STAND_UP 从模型的初始关节角度以 `3t²-2t³` 插值至默认角度。
 此阶段的吊带用有界支撑力和阻尼矩将骨盆维持在约 0.79 m 的直立姿态。
-进入 RL 的同一物理步清零所有物体的 `xfrc_applied`，此后仅显式手动推扰可以施加外力。
+进入 RL 的同一物理步清零所有物体的 `xfrc_applied`。RL 阶段可显式开启手动或定时推扰。
 RL 每 `lround(step_dt/0.002)` 个物理步推理一次，并在间隔内保持 q_des。
 step_dt 必须是 0.002 的整数倍。E_STOP 将 Kp 项清零，仅保留 `-Kd*dq` 的限幅阻尼。
 
@@ -131,6 +131,34 @@ step_dt 必须是 0.002 的整数倍。E_STOP 将 Kp 项清零，仅保留 `-Kd*
 推理计时只覆盖单次 CPU Session.Run，包含首次实际推理，P99 使用 nearest-rank。
 `--debug-ticks N` 打印前 N 次 RL 推理的仿真时刻、骨盆高度、倾斜角、机身系重力与角速度，
 以及相对关节角、原始动作和限幅后关节力矩的最大绝对值。诊断在当前推理步积分前记录，默认关闭。
+
+压测开关默认关闭。`--payload-mass KG` 在 `pelvis` 加质量并按质量比缩放惯量，
+`--payload-body NAME` 可选择其他刚体，`--com-offset X Y Z` 按刚体局部系偏移质心。
+`--friction MU` 覆盖全部 world 静态几何体及相关显式接触对的滑动摩擦。
+`--kp-scale F` 和 `--kd-scale F` 缩放显式 PD 增益。
+`--action-delay-ms MS` 每 2 ms 推进一次目标位置队列，启动时预填站立目标。
+时长须是 2 ms 的整数倍，Actor 历史仍记录原始推理动作。
+`--headless --push-force N` 以 3 s 默认间隔和 0.15 s 默认时长施加世界系的
+`+Y、-Y、+X、-X` 骨盆脉冲，可用 `--push-interval S` 和 `--push-duration S` 覆盖。
+第一段脉冲在进入 RL 后经过一个间隔才开始。`--push-dv M/S` 则在每个周期开始时，
+按机器人 yaw 朝向叠加一次水平速度增量。两种定时推扰互斥。
+
+`--json-out PATH` 保存评测和终止原因。单足与世界静态地形存在法向力至少 1 N 的接触时计为支撑。
+摆动净空从鞋底碰撞体的最低点测到其下方地形。完整摆动必须经历离地和落地，
+首尾截断段不计入 `mean_peak_swing_clearance_m`。`max_foot_z_m` 仍记录踝连杆原点的最高世界 Z。
+`leg_torque_sat_ratio` 是 12 个腿关节跨全部 RL 物理步的饱和比例，
+`peak_torque_util` 是已限幅力矩相对上限的峰值，`push_impulse_ns` 是时间积分后的力脉冲冲量总量。
+对应样本不存在时写 `null`。
+
+从仓库根目录运行评测矩阵，可传入多个策略。默认评测运行 M1/M2/M3 的全部协议时长，
+`--quick` 保留所有 13 个条件并缩短试验时长，提前定时推扰。
+
+```bash
+python3 scripts/eval_matrix.py --quick --output-dir logs/eval_matrix \
+  rough_full_seed42=policies/rough_full_seed42/exported/policy.onnx:policies/rough_full_seed42/params/deploy.yaml
+```
+
+输出包含 `results.csv`、`results.json`、`comparison.md` 和各次运行的原始日志。
 
 `verify_onnx_parity.py` 使用固定种子 20261203 生成 16 个 `[1,480]` float32 正态样本，
 将相同字节交给 Python ORT 和 `test_onnx_parity`，严格要求 `max_abs_diff < 1e-5`。

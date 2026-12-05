@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -19,10 +21,22 @@ namespace {
 constexpr double kStandSeconds = 1.0;
 constexpr double kDirectHeight = 0.80;
 constexpr double kHarnessHeight = 0.79;
+constexpr double kTimeEpsilon = 1e-10;
 // 仅在 motor 没有 ctrlrange 时使用实机兜底值；XML 的 50 Nm 限幅优先保留。
 constexpr JointArray kHardwareTorque = {
     88, 88, 88, 139, 25, 25, 88, 88, 88, 139, 25, 25, 88, 25, 25,
     25, 25, 25, 25, 25, 5, 5, 25, 25, 25, 25, 25, 5, 5};
+
+void writeJsonString(std::ostream& out, const std::string& value) {
+  constexpr char hex[] = "0123456789abcdef";
+  out << '"';
+  for (const unsigned char c : value) {
+    if (c == '"' || c == '\\') out << '\\' << static_cast<char>(c);
+    else if (c < 0x20) out << "\\u00" << hex[c >> 4] << hex[c & 0x0F];
+    else out << static_cast<char>(c);
+  }
+  out << '"';
+}
 
 double symmetricLimit(const mjtNum* bounds, const std::string& label) {
   if (!std::isfinite(bounds[0]) || !std::isfinite(bounds[1]) || bounds[0] >= 0.0 || bounds[1] <= 0.0)
@@ -163,9 +177,9 @@ const char* stateName(State state) {
 }
 
 MujocoSim::MujocoSim(DeployConfig config, const std::string& model, const std::string& policy,
-                     StandupMode standup_mode, std::size_t debug_ticks)
+                     StandupMode standup_mode, std::size_t debug_ticks, StressOptions stress)
     : config_(std::move(config)), policy_(policy), observations_(config_.observations),
-      standup_mode_(standup_mode), debug_ticks_(debug_ticks) {
+      standup_mode_(standup_mode), debug_ticks_(debug_ticks), stress_(std::move(stress)) {
   char error[2048]{};
   model_.reset(mj_loadXML(model.c_str(), nullptr, error, sizeof(error)));
   if (!model_) throw std::runtime_error(std::string("MuJoCo model load failed: ") + error);
@@ -174,6 +188,7 @@ MujocoSim::MujocoSim(DeployConfig config, const std::string& model, const std::s
   resolveMappings();
   data_.reset(mj_makeData(model_.get()));
   if (!data_) throw std::runtime_error("mj_makeData failed");
+  configureStress();
   std::cout << "MuJoCo " << mj_versionString() << ", ONNX Runtime " << Ort::GetVersionString() << '\n'
             << "Model timestep=" << xml_timestep << " s; forced physics_dt=" << kPhysicsDt
             << " s; step_dt=" << config_.step_dt << " s; decimation=" << config_.decimation << '\n'
@@ -185,6 +200,101 @@ MujocoSim::MujocoSim(DeployConfig config, const std::string& model, const std::s
             << ", dof_adr=" << free_dof_adr_ << '\n'
             << "Standup mode: " << (standup_mode_ == StandupMode::Direct ? "direct" : "harness") << '\n';
   reset();
+}
+
+void MujocoSim::configureStress() {
+  auto* m = model_.get();
+  for (const double value : {stress_.payload_mass, stress_.friction.value_or(0.0), stress_.kp_scale,
+                             stress_.kd_scale, stress_.push_force, stress_.push_dv, stress_.action_delay_ms})
+    if (!std::isfinite(value) || value < 0.0)
+      throw std::invalid_argument("stress magnitudes and delay must be finite and nonnegative");
+  if (stress_.push_force > 0.0 && stress_.push_dv > 0.0)
+    throw std::invalid_argument("choose --push-force or --push-dv");
+  if (!std::isfinite(stress_.push_interval) || stress_.push_interval < kPhysicsDt ||
+      !std::isfinite(stress_.push_duration) || stress_.push_duration <= 0.0 ||
+      (stress_.push_force > 0.0 && stress_.push_duration > stress_.push_interval))
+    throw std::invalid_argument("invalid push interval or pulse duration");
+  const double steps = stress_.action_delay_ms / (1000.0 * kPhysicsDt);
+  const double rounded = std::round(steps);
+  if (std::abs(steps - rounded) > 1e-9 || rounded >= static_cast<double>(pending_targets_.max_size()))
+    throw std::invalid_argument("--action-delay-ms must be a nonnegative multiple of 2 ms");
+  delay_steps_ = static_cast<std::size_t>(rounded);
+  bool shift_com = false;
+  for (const double value : stress_.com_offset) {
+    if (!std::isfinite(value)) throw std::invalid_argument("CoM offset must be finite");
+    shift_com |= value != 0.0;
+  }
+  if (stress_.payload_mass > 0.0 || shift_com) {
+    const int body = mj_name2id(m, mjOBJ_BODY, stress_.payload_body.c_str());
+    if (body <= 0 || m->body_mass[body] <= 0.0)
+      throw std::runtime_error("payload requires a positive-mass body: " + stress_.payload_body);
+    const double mass = m->body_mass[body] + stress_.payload_mass;
+    const double ratio = mass / m->body_mass[body];
+    // 对齐训练：惯量按质量比缩放，CoM 偏置在刚体局部系叠加。
+    if (!std::isfinite(ratio)) throw std::invalid_argument("payload mass ratio overflows");
+    for (int i = 0; i < 3; ++i) {
+      auto& moment = m->body_inertia[3 * body + i];
+      auto& center = m->body_ipos[3 * body + i];
+      moment *= ratio;
+      center += stress_.com_offset[i];
+      if (!std::isfinite(moment) || !std::isfinite(center))
+        throw std::invalid_argument("payload inertia or CoM overflows");
+    }
+    m->body_mass[body] = mass;
+    if (shift_com) m->body_sameframe[body] = mjSAMEFRAME_NONE;
+    mj_setConst(m, data_.get());
+  }
+
+  std::vector<bool> collidable(m->ngeom);
+  for (int g = 0; g < m->ngeom; ++g) collidable[g] = m->geom_contype[g] || m->geom_conaffinity[g];
+  for (int p = 0; p < m->npair; ++p) {
+    const int a = m->pair_geom1[p], b = m->pair_geom2[p];
+    collidable[a] = collidable[b] = true;
+    if (stress_.friction && (m->geom_bodyid[a] == 0 || m->geom_bodyid[b] == 0))
+      m->pair_friction[5 * p] = m->pair_friction[5 * p + 1] = *stress_.friction;
+  }
+  int robot_priority = 0;
+  for (int g = 0; g < m->ngeom; ++g) {
+    if (m->geom_bodyid[g] != 0) robot_priority = std::max(robot_priority, m->geom_priority[g]);
+    else if (collidable[g]) terrain_geoms_.push_back(g);
+  }
+  if (stress_.friction) {
+    if (terrain_geoms_.empty() || robot_priority == std::numeric_limits<int>::max())
+      throw std::runtime_error("--friction requires world terrain and a usable contact priority");
+    // 世界地形优先于机器人，避免等优先级取较大摩擦系数而掩盖低摩擦压测。
+    for (int g = 0; g < m->ngeom; ++g) {
+      if (m->geom_bodyid[g] != 0) continue;
+      m->geom_friction[3 * g] = *stress_.friction;
+      m->geom_priority[g] = std::max(m->geom_priority[g], robot_priority + 1);
+    }
+  }
+
+  for (std::size_t s = 0; s < kJoints; ++s) {
+    const auto& name = config_.joint_names[s];
+    leg_joints_[s] = name.rfind("left_hip_", 0) == 0 || name.rfind("right_hip_", 0) == 0 ||
+        name == "left_knee_joint" || name == "right_knee_joint" ||
+        name.rfind("left_ankle_", 0) == 0 || name.rfind("right_ankle_", 0) == 0;
+  }
+  if (stress_.json_out.empty()) return;
+  foot_body_ids_ = {mj_name2id(m, mjOBJ_BODY, "left_ankle_roll_link"),
+                    mj_name2id(m, mjOBJ_BODY, "right_ankle_roll_link")};
+  if (terrain_geoms_.empty() || foot_body_ids_[0] < 0 || foot_body_ids_[1] < 0 ||
+      std::count(leg_joints_.begin(), leg_joints_.end(), true) != 12)
+    throw std::runtime_error("--json-out requires world terrain, both ankle_roll_link bodies and 12 leg joints");
+  for (int g = 0; g < m->ngeom; ++g) {
+    if (!collidable[g]) continue;
+    for (std::size_t f = 0; f < foot_body_ids_.size(); ++f) {
+      for (int body = m->geom_bodyid[g]; body > 0; body = m->body_parentid[body]) {
+        if (body != foot_body_ids_[f]) continue;
+        if (m->geom_type[g] != mjGEOM_SPHERE && m->geom_type[g] != mjGEOM_BOX)
+          throw std::runtime_error("sole clearance requires sphere or box collision pads");
+        sole_geoms_[f].push_back(g);
+        break;
+      }
+    }
+  }
+  if (sole_geoms_[0].empty() || sole_geoms_[1].empty())
+    throw std::runtime_error("--json-out requires collision pads on both feet");
 }
 
 void MujocoSim::resolveMappings() {
@@ -252,6 +362,7 @@ void MujocoSim::reset() {
     initial_position_[p] = data_->qpos[joints_[config_.joint_ids_map[p]].qpos_adr];
   desired_position_ = initial_position_;
   last_action_.fill(0.0f);
+  pending_targets_.clear();
   command_.fill(0.0);
   observations_.reset();
   state_ = State::STAND_UP;
@@ -261,6 +372,8 @@ void MujocoSim::reset() {
   push_end_time_ = -1.0;
   termination_reason_.clear();
   evaluation_ = {};
+  seen_stance_.fill(false);
+  swing_peaks_ = {};
   if (standup_mode_ == StandupMode::Direct) enterWalk();
   else std::cout << "State -> STAND_UP (1.0 s smooth interpolation with harness, then hold)\n";
 }
@@ -282,6 +395,10 @@ void MujocoSim::enterWalk() {
   push_end_time_ = -1.0;
   observations_.reset();
   last_action_.fill(0.0f);
+  policy_target_ = desired_position_;
+  // 物理步队列预填站立 q_des，第一帧推理不改变延迟期间的站立目标。
+  pending_targets_.assign(delay_steps_, desired_position_);
+  last_velocity_push_period_ = 0.0;
   rl_tick_ = 0;
   walk_start_time_ = data_->time;
   state_ = State::RL_WALK;
@@ -336,7 +453,39 @@ double MujocoSim::tiltAngle() const {
 }
 
 bool MujocoSim::fallen() const {
-  return tiltAngle() > 1.05 || data_->xpos[3 * pelvis_body_id_ + 2] < 0.35;
+  if (tiltAngle() > 1.05) return true;
+  const auto* pelvis = data_->xpos + 3 * pelvis_body_id_;
+  const auto ground = groundHeight(pelvis);
+  return ground && pelvis[2] - *ground < 0.35;
+}
+
+std::optional<double> MujocoSim::groundHeight(const mjtNum* point) const {
+  if (terrain_geoms_.empty()) return 0.0;  // 仅无地形的测试模型
+  std::optional<double> height;
+  const mjtNum ray[] = {0, 0, -1};
+  for (const int geom : terrain_geoms_) {
+    const auto* position = data_->geom_xpos + 3 * geom;
+    const auto* rotation = data_->geom_xmat + 9 * geom;
+    const auto type = model_->geom_type[geom];
+    double hit;
+    if (type == mjGEOM_PLANE) {
+      if (rotation[8] <= 0.0) continue;
+      hit = position[2] - (rotation[2] * (point[0] - position[0]) +
+                           rotation[5] * (point[1] - position[1])) / rotation[8];
+    } else {
+      const mjtNum origin[] = {point[0], point[1],
+          std::max(point[2], position[2] + model_->geom_rbound[geom]) + 1.0};
+      double distance;
+      if (type == mjGEOM_MESH) distance = mj_rayMesh(model_.get(), data_.get(), geom, origin, ray);
+      else if (type == mjGEOM_HFIELD) distance = mj_rayHfield(model_.get(), data_.get(), geom, origin, ray);
+      else distance = mju_rayGeom(position, rotation, model_->geom_size + 3 * geom, origin, ray, type);
+      if (distance < 0.0 || !std::isfinite(distance)) continue;
+      hit = origin[2] - distance;
+    }
+    // 平地、坡面、台阶重叠时取同一 XY 处最高的静态表面。
+    height = std::max(height.value_or(hit), hit);
+  }
+  return height;
 }
 
 bool MujocoSim::finiteState() const {
@@ -376,11 +525,21 @@ void MujocoSim::applyPd() {
     const int s = config_.joint_ids_map[p];
     const auto& b = joints_[s];
     // Kp/Kd 按 SDK 序；q_des 按 Policy 序。这里只有这一层显式 PD。
-    const double raw_tau = (state_ == State::E_STOP ? 0.0 :
-        config_.stiffness[s] * (desired_position_[p] - data_->qpos[b.qpos_adr])) -
-        config_.damping[s] * data_->qvel[b.dof_adr];
+    const bool stopped = state_ == State::E_STOP;
+    const double raw_tau = (stopped ? 0.0 :
+        (stress_.kp_scale * config_.stiffness[s]) * (desired_position_[p] - data_->qpos[b.qpos_adr])) -
+        ((stopped ? 1.0 : stress_.kd_scale) * config_.damping[s]) * data_->qvel[b.dof_adr];
     data_->ctrl[b.act_id] = std::clamp(raw_tau, -b.torque_limit, b.torque_limit);
-    if (std::abs(raw_tau) >= b.torque_limit) ++saturated;
+    const bool at_limit = std::abs(raw_tau) >= b.torque_limit;
+    if (at_limit) ++saturated;
+    if (state_ == State::RL_WALK) {
+      evaluation_.peak_torque_util = std::max(evaluation_.peak_torque_util,
+                                             std::abs(data_->ctrl[b.act_id]) / b.torque_limit);
+      if (leg_joints_[s]) {
+        ++evaluation_.leg_torque_samples;
+        if (at_limit) ++evaluation_.leg_saturated;
+      }
+    }
   }
   if (state_ == State::RL_WALK)
     evaluation_.peak_saturation_ratio = std::max(evaluation_.peak_saturation_ratio,
@@ -406,12 +565,42 @@ void MujocoSim::applyHarness() {
   for (int axis = 0; axis < 3; ++axis) wrench[3 + axis] = std::clamp(torque[axis], -60.0, 60.0);
 }
 
-void MujocoSim::applyExternalForces() {
-  // 每步重建外力，RL_WALK 中唯一可写入的来源是显式手动推扰。
+void MujocoSim::applyExternalForces(bool headless) {
+  // 每步先清零，外力仅来自起立吊带或显式开启的推扰。
   mju_zero(data_->xfrc_applied, 6 * model_->nbody);
   if (state_ == State::STAND_UP && standup_mode_ == StandupMode::Harness) applyHarness();
   if (state_ != State::E_STOP && data_->time + 1e-10 < push_end_time_)
     data_->xfrc_applied[6 * pelvis_body_id_ + 1] += 100.0;
+  if (!headless || state_ != State::RL_WALK || stress_.push_force == 0.0) return;
+  const double elapsed = rl_tick_ * kPhysicsDt;
+  const double period = pushPeriod();
+  if (period < 1.0 || elapsed - period * stress_.push_interval + kTimeEpsilon >= stress_.push_duration) return;
+  // 以进入 RL_WALK 为时间原点，第一段窗口在一个 interval 后开始。
+  const int direction = static_cast<int>(std::fmod(period - 1.0, 4.0));
+  auto* wrench = data_->xfrc_applied + 6 * pelvis_body_id_;
+  wrench[direction < 2 ? 1 : 0] += direction % 2 == 0 ? stress_.push_force : -stress_.push_force;
+  evaluation_.push_impulse_ns += stress_.push_force * kPhysicsDt;
+}
+
+double MujocoSim::pushPeriod() const {
+  return std::floor((rl_tick_ * kPhysicsDt + kTimeEpsilon) / stress_.push_interval);
+}
+
+void MujocoSim::applyVelocityPush(bool headless) {
+  if (!headless || stress_.push_dv == 0.0) return;
+  const double period = pushPeriod();
+  if (period <= last_velocity_push_period_) return;
+  last_velocity_push_period_ = period;
+  const int direction = static_cast<int>(std::fmod(period - 1.0, 4.0));
+  const double delta = direction % 2 == 0 ? stress_.push_dv : -stress_.push_dv;
+  const double dx = direction < 2 ? 0.0 : delta;
+  const double dy = direction < 2 ? delta : 0.0;
+  const auto q = pelvisQuaternion();
+  const double yaw = std::atan2(2.0 * (q.w()*q.z() + q.x()*q.y()), 1.0 - 2.0 * (q.y()*q.y() + q.z()*q.z()));
+  // 与训练一样给根部线速度叠加水平 Δv，仅使用 yaw，保持 z 和角速度不变。
+  auto* velocity = data_->qvel + free_dof_adr_;
+  velocity[0] += std::cos(yaw) * dx - std::sin(yaw) * dy;
+  velocity[1] += std::sin(yaw) * dx + std::cos(yaw) * dy;
 }
 
 void MujocoSim::printDebugTick() const {
@@ -444,9 +633,79 @@ void MujocoSim::sampleEvaluation() {
   }
   ++evaluation_.samples;
   evaluation_.walking_time = data_->time - walk_start_time_;
+  if (foot_body_ids_[0] >= 0) sampleFeet();
 }
 
-void MujocoSim::step(bool auto_walk) {
+std::array<bool, 2> MujocoSim::footStance() const {
+  std::array<bool, 2> stance{};
+  for (int i = 0; i < data_->ncon; ++i) {
+    const auto& contact = data_->contact[i];
+    if (contact.efc_address < 0 || contact.geom[0] < 0 || contact.geom[1] < 0) continue;
+    const int other = model_->geom_bodyid[contact.geom[0]] == 0 ? contact.geom[1] :
+                      model_->geom_bodyid[contact.geom[1]] == 0 ? contact.geom[0] : -1;
+    if (other < 0) continue;
+    for (std::size_t f = 0; f < sole_geoms_.size(); ++f) {
+      const auto& pads = sole_geoms_[f];
+      if (stance[f] || std::find(pads.begin(), pads.end(), other) == pads.end()) continue;
+      mjtNum wrench[6]{};
+      mj_contactForce(model_.get(), data_.get(), i, wrench);
+      stance[f] = wrench[0] >= 1.0;  // 接触坐标系第一分量是法向力，单位 N
+    }
+  }
+  return stance;
+}
+
+std::optional<double> MujocoSim::soleClearance(std::size_t foot) const {
+  std::optional<double> clearance;
+  const auto sample = [&](const std::array<mjtNum, 3>& point) {
+    if (const auto ground = groundHeight(point.data())) {
+      const double gap = point[2] - *ground;
+      clearance = std::min(clearance.value_or(gap), gap);
+    }
+  };
+  for (const int geom : sole_geoms_.at(foot)) {
+    const auto* center = data_->geom_xpos + 3 * geom;
+    const auto* size = model_->geom_size + 3 * geom;
+    // 由碰撞体的世界变换扣除鞋底偏置，脚掌倾斜时也用真实底面。
+    if (model_->geom_type[geom] == mjGEOM_SPHERE) {
+      sample({center[0], center[1], center[2] - size[0]});
+    } else {
+      const auto* rotation = data_->geom_xmat + 9 * geom;
+      for (int mask = 0; mask < 8; ++mask) {
+        std::array<mjtNum, 3> corner{center[0], center[1], center[2]};
+        for (int row = 0; row < 3; ++row)
+          for (int axis = 0; axis < 3; ++axis)
+            corner[row] += rotation[3 * row + axis] * size[axis] * ((mask & (1 << axis)) ? 1 : -1);
+        sample(corner);
+      }
+    }
+  }
+  return clearance;
+}
+
+void MujocoSim::sampleFeet() {
+  const auto stance = footStance();
+  for (std::size_t f = 0; f < foot_body_ids_.size(); ++f) {
+    const double z = data_->xpos[3 * foot_body_ids_[f] + 2];
+    evaluation_.max_foot_z = std::max(evaluation_.max_foot_z.value_or(z), z);
+    if (stance[f]) {
+      seen_stance_[f] = true;
+      if (swing_peaks_[f]) {
+        evaluation_.peak_swing_clearance_sum += *swing_peaks_[f];
+        ++evaluation_.completed_swings;
+        swing_peaks_[f].reset();
+      }
+    } else if (const auto clearance = soleClearance(f)) {
+      const double z_sole = std::max(0.0, *clearance);
+      evaluation_.swing_clearance_sum += z_sole;
+      ++evaluation_.swing_samples;
+      // 完整周期必须从支撑离地再落地，评测首尾的截断段不计入峰值均值。
+      if (seen_stance_[f]) swing_peaks_[f] = std::max(swing_peaks_[f].value_or(0.0), z_sole);
+    }
+  }
+}
+
+void MujocoSim::step(bool headless) {
   if (!finiteState()) {
     emergencyStop("non_finite_state");
     throw std::runtime_error("MuJoCo state contains NaN/Inf");
@@ -457,28 +716,36 @@ void MujocoSim::step(bool auto_walk) {
     const double blend = t * t * (3.0 - 2.0 * t);
     for (std::size_t p = 0; p < kJoints; ++p)
       desired_position_[p] = initial_position_[p] + blend * (config_.default_joint_pos[p] - initial_position_[p]);
-    if (data_->time + 1e-10 >= kStandSeconds && (auto_walk || walk_requested_)) enterWalk();
+    if (data_->time + kTimeEpsilon >= kStandSeconds && (headless || walk_requested_)) enterWalk();
   }
   const bool walking = state_ == State::RL_WALK;
+  if (walking) applyVelocityPush(headless);
   const bool inference_tick = walking && rl_tick_ % config_.decimation == 0;
   if (inference_tick) {
     try {
       const auto obs = observations_.push(rawObservationTerms());
-      const auto action = policy_.infer(obs);
-      // 每次推理仅执行一次 scale + offset；last_action 保存未处理的原始动作。
+      last_action_ = policy_.infer(obs);
+      // 只延迟执行器目标；Actor 的 last_action 仍是上一步的原始策略输出。
       for (std::size_t p = 0; p < kJoints; ++p)
-        desired_position_[p] = config_.action_clip[p].apply(
-            static_cast<double>(action[p]) * config_.action_scale[p] + config_.action_offset[p]);
-      last_action_ = action;
+        policy_target_[p] = config_.action_clip[p].apply(
+            static_cast<double>(last_action_[p]) * config_.action_scale[p] + config_.action_offset[p]);
       evaluation_.inference_us.push_back(policy_.lastInferenceUs());
     } catch (...) {
       emergencyStop("policy_error");
       throw;
     }
   }
+  if (walking) {
+    desired_position_ = policy_target_;
+    if (delay_steps_ > 0) {
+      pending_targets_.push_back(policy_target_);
+      desired_position_ = pending_targets_.front();
+      pending_targets_.pop_front();
+    }
+  }
   applyPd();
   if (inference_tick && evaluation_.inference_us.size() <= debug_ticks_) printDebugTick();
-  applyExternalForces();
+  applyExternalForces(headless);
   const double before = data_->time;
   mj_step(model_.get(), data_.get());
   // mj_step 后刷新运动学，确保跌倒判定/渲染使用同一时刻的 qpos 和 xpos。
@@ -495,6 +762,19 @@ void MujocoSim::step(bool auto_walk) {
 }
 
 void MujocoSim::printReport(const std::string& reason) const {
+  std::array<std::optional<double>, 3> rmse;
+  if (evaluation_.samples) {
+    for (std::size_t i = 0; i < rmse.size(); ++i)
+      rmse[i] = std::sqrt(evaluation_.squared_error[i] / evaluation_.samples);
+  }
+  std::optional<double> mean_us, p99_us;
+  if (!evaluation_.inference_us.empty()) {
+    auto sorted = evaluation_.inference_us;
+    std::sort(sorted.begin(), sorted.end());
+    mean_us = std::accumulate(sorted.begin(), sorted.end(), 0.0) / sorted.size();
+    p99_us = sorted[static_cast<std::size_t>(std::ceil(0.99 * sorted.size())) - 1];
+  }
+
   std::cout << std::fixed << std::setprecision(6)
             << "=== Sim2Sim evaluation (RL_WALK samples only) ===\n"
             << "Survival time: " << evaluation_.walking_time << " s\n"
@@ -504,23 +784,49 @@ void MujocoSim::printReport(const std::string& reason) const {
     std::cout << "Body-frame tracking RMSE [vx, vy, wz]: [";
     for (std::size_t i = 0; i < 3; ++i) {
       if (i) std::cout << ", ";
-      std::cout << std::sqrt(evaluation_.squared_error[i] / evaluation_.samples);
+      std::cout << *rmse[i];
     }
     std::cout << "] (m/s, m/s, rad/s); samples=" << evaluation_.samples << '\n';
   } else {
     std::cout << "Body-frame tracking RMSE [vx, vy, wz]: N/A (no RL_WALK samples)\n";
   }
-  if (!evaluation_.inference_us.empty()) {
-    auto sorted = evaluation_.inference_us;
-    std::sort(sorted.begin(), sorted.end());
-    const double mean = std::accumulate(sorted.begin(), sorted.end(), 0.0) / sorted.size();
-    const std::size_t p99 = static_cast<std::size_t>(std::ceil(0.99 * sorted.size())) - 1;
-    std::cout << "ONNX inference mean/P99: " << mean << " / " << sorted[p99] << " us; calls=" << sorted.size() << '\n';
+  if (mean_us) {
+    std::cout << "ONNX inference mean/P99: " << *mean_us << " / " << *p99_us
+              << " us; calls=" << evaluation_.inference_us.size() << '\n';
   } else {
     std::cout << "ONNX inference mean/P99: N/A (no calls)\n";
   }
   std::cout << "Peak torque saturation ratio: " << evaluation_.peak_saturation_ratio << " ("
             << 100.0 * evaluation_.peak_saturation_ratio << "% of 29 joints per physics step)\n";
+
+  if (stress_.json_out.empty()) return;
+  std::ofstream out(stress_.json_out);
+  out.imbue(std::locale::classic());
+  out << std::setprecision(10) << "{\n  \"termination\": ";
+  writeJsonString(out, reason);
+  const double absent = std::numeric_limits<double>::quiet_NaN();
+  const auto average = [absent](double sum, std::size_t count) { return count == 0 ? absent : sum / count; };
+  const auto metric = [&](const char* name, double value) {
+    out << ",\n  \"" << name << "\": ";
+    if (std::isfinite(value)) out << value;
+    else out << "null";
+  };
+  metric("survival_s", evaluation_.walking_time);
+  metric("rmse_vx", rmse[0].value_or(absent));
+  metric("rmse_vy", rmse[1].value_or(absent));
+  metric("rmse_wz", rmse[2].value_or(absent));
+  metric("onnx_mean_us", mean_us.value_or(absent));
+  metric("onnx_p99_us", p99_us.value_or(absent));
+  metric("peak_torque_sat_ratio", evaluation_.peak_saturation_ratio);
+  metric("mean_swing_foot_clearance_m", average(evaluation_.swing_clearance_sum, evaluation_.swing_samples));
+  metric("mean_peak_swing_clearance_m", average(evaluation_.peak_swing_clearance_sum, evaluation_.completed_swings));
+  metric("max_foot_z_m", evaluation_.max_foot_z.value_or(absent));
+  metric("push_impulse_ns", evaluation_.push_impulse_ns);
+  metric("leg_torque_sat_ratio", average(evaluation_.leg_saturated, evaluation_.leg_torque_samples));
+  metric("peak_torque_util", evaluation_.peak_torque_util);
+  out << "\n}\n";
+  out.close();
+  if (!out) throw std::runtime_error("cannot write evaluation JSON to " + stress_.json_out);
 }
 
 int MujocoSim::runHeadless(double duration) {

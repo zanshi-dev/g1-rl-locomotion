@@ -83,11 +83,14 @@ void testConfig(const std::filesystem::path& root, const TempDirectory& temp) {
   std::cout << "PASS: real YAML dimensions, mapping validation, explicit names, action clip\n";
 }
 
-std::filesystem::path makeModel(const TempDirectory& temp, bool missing_actuator) {
-  const auto path = temp.path / (missing_actuator ? "missing.xml" : "permuted.xml");
+std::filesystem::path makeModel(const TempDirectory& temp, bool missing_actuator, bool with_pair = false) {
+  const auto path = temp.path / (with_pair ? "paired.xml" : missing_actuator ? "missing.xml" : "permuted.xml");
   std::ofstream out(path);
-  out << "<mujoco><option timestep='0.01'/><worldbody>"
-      << "<body name='dummy'><joint name='dummy_hinge'/><inertial pos='0 0 0' mass='1' diaginertia='1 1 1'/></body>"
+  out << "<mujoco><option timestep='0.01'/><worldbody>";
+  if (with_pair) out << "<geom name='test_ground' type='plane' size='0 0 0.1'/>";
+  out << "<body name='dummy'><joint name='dummy_hinge'/><inertial pos='0 0 0' mass='1' diaginertia='1 1 1'/>";
+  if (with_pair) out << "<geom name='dummy_geom' size='0.02'/>";
+  out << "</body>"
       << "<body name='pelvis' pos='0 0 0.793'><joint name='nonstandard_free' type='free'/>"
       << "<inertial pos='0 0 0' mass='5' diaginertia='1 1 1'/>";
   // 关节顺序反转，前置非受控关节，freejoint 地址也不再为零。
@@ -102,7 +105,10 @@ std::filesystem::path makeModel(const TempDirectory& temp, bool missing_actuator
     if (s == 1) out << " forcerange='-12 12'";
     out << "/>";
   }
-  out << "</actuator></mujoco>";
+  out << "</actuator>";
+  if (with_pair)
+    out << "<contact><pair geom1='test_ground' geom2='dummy_geom' friction='0.8 0.9 0.005 0.002 0.002'/></contact>";
+  out << "</mujoco>";
   return path;
 }
 
@@ -212,7 +218,7 @@ void testPhysics(const std::filesystem::path& root, const TempDirectory& temp) {
 }
 
 void testHarness(const std::filesystem::path& root) {
-  const auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
   g1::MujocoSim sim(config, (root / "assets/g1/scene_29dof.xml").string(),
                    (root / "policies/day1_smoke/exported/policy.onnx").string(), g1::StandupMode::Harness);
   auto* d = sim.data();
@@ -258,6 +264,211 @@ void testHarness(const std::filesystem::path& root) {
   check_release(true);
   std::cout << "PASS: harness height/tilt, GUI waiting, automatic release, exact zero RL external forces\n";
 }
+
+void testDelayAndPush(const std::filesystem::path& root, const TempDirectory& temp) {
+  auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  config.action_offset[0] += 0.03;  // 区分站立目标预填与零动作 offset
+  const auto policy_path = (root / "policies/day1_smoke/exported/policy.onnx").string();
+  g1::StressOptions stress;
+  stress.kp_scale = 0.85;
+  stress.kd_scale = 1.15;
+  stress.action_delay_ms = 10.0;  // 5 个物理步，小于单次策略周期
+  stress.push_force = 3.0;
+  stress.push_interval = 0.012;  // 6 个物理步
+  stress.push_duration = 0.004;  // 2 个物理步
+  g1::MujocoSim sim(config, makeModel(temp, false).string(), policy_path, g1::StandupMode::Direct, 0, stress);
+  sim.setCommand({0.3, 0.0, 0.0});
+  const auto* d = sim.data();
+  g1::OnnxPolicy reference(policy_path);
+  g1::ObsBuffer history(config.observations);
+  std::vector<g1::Action> network_actions;
+  const std::array<std::array<double, 2>, 4> expected_directions{{{0, 3}, {0, -3}, {3, 0}, {-3, 0}}};
+  for (int tick = 0; tick <= 31; ++tick) {
+    if (tick % config.decimation == 0) network_actions.push_back(reference.infer(history.push(sim.rawObservationTerms())));
+    g1::JointArray expected_tau{};
+    for (std::size_t p = 0; p < g1::kJoints; ++p) {
+      const auto s = config.joint_ids_map[p];
+      const auto& b = sim.bindings()[s];
+      const double q_des = tick < 5 ? config.default_joint_pos[p] : config.action_clip[p].apply(
+          network_actions[(tick - 5) / config.decimation][p] * config.action_scale[p] + config.action_offset[p]);
+      expected_tau[s] = std::clamp(stress.kp_scale * config.stiffness[s] * (q_des - d->qpos[b.qpos_adr]) -
+          stress.kd_scale * config.damping[s] * d->qvel[b.dof_adr], -b.torque_limit, b.torque_limit);
+    }
+    sim.step(true);
+    require(sim.state() == g1::State::RL_WALK, "stress fixture should survive until the delayed action appears");
+    for (std::size_t s = 0; s < g1::kJoints; ++s)
+      near(d->ctrl[sim.bindings()[s].act_id], expected_tau[s], 1e-8, "queue and scaled PD actuator effort");
+    const auto raw = sim.rawObservationTerms();
+    for (std::size_t t = 0; t < config.observations.size(); ++t) {
+      if (config.observations[t].name != "last_action") continue;
+      require(std::equal(raw[t].begin(), raw[t].end(), network_actions.back().begin()),
+              "delay must not change raw actor history");
+    }
+    if (tick < 6 || tick % 6 >= 2) {
+      requireZeroExternalForces(sim);
+    } else {
+      const auto direction = expected_directions[(tick / 6 - 1) % 4];
+      const auto* wrench = d->xfrc_applied + 6 * sim.pelvisBodyId();
+      near(wrench[0], direction[0], 0, "pulse x direction and magnitude");
+      near(wrench[1], direction[1], 0, "pulse y direction and magnitude");
+      for (int i = 2; i < 6; ++i) near(wrench[i], 0, 0, "pulse must be horizontal with no applied torque");
+    }
+  }
+  near(sim.evaluation().push_impulse_ns, 0.06, 1e-12, "actual integrated force-pulse impulse");
+  sim.reset();
+  for (int i = 0; i < 8; ++i) {
+    sim.step(false);
+    requireZeroExternalForces(sim);
+    if (i < 5)
+      for (const auto& b : sim.bindings()) near(d->ctrl[b.act_id], 0, 1e-10, "reset must prime the standing targets");
+  }
+  std::cout << "PASS: 10 ms physical-step target delay, standing prefill, raw action history, gain scales and force impulse\n";
+}
+
+void testVelocityPushAndSaturation(const std::filesystem::path& root, const TempDirectory& temp) {
+  auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  const auto policy = (root / "policies/day1_smoke/exported/policy.onnx").string();
+  const auto model = makeModel(temp, false).string();
+  g1::StressOptions stress;
+  stress.kp_scale = 0.0;
+  stress.kd_scale = 0.0;
+  stress.push_dv = 0.5;
+  stress.push_interval = 0.012;
+  g1::MujocoSim sim(config, model, policy, g1::StandupMode::Direct, 0, stress);
+  sim.data()->qpos[sim.freeQposAdr() + 3] = std::sqrt(0.5);
+  sim.data()->qpos[sim.freeQposAdr() + 6] = std::sqrt(0.5);
+  mj_forward(sim.model(), sim.data());
+  const auto* v = sim.data()->qvel + sim.freeDofAdr();
+  for (int tick = 0; tick <= 13; ++tick) {
+    sim.step(true);
+    near(v[0], tick >= 6 && tick < 12 ? -0.5 : 0.0, 1e-10, "yaw-aligned instantaneous push");
+    near(v[1], 0.0, 1e-10, "90-degree yaw push has no world y component");
+    near(v[2], (tick + 1) * g1::kPhysicsDt * sim.model()->opt.gravity[2], 1e-10, "push preserves ballistic z");
+    requireZeroExternalForces(sim);
+  }
+  near(sim.evaluation().push_impulse_ns, 0.0, 0, "velocity push is not a force impulse");
+
+  config.stiffness.fill(0.0);
+  config.damping.fill(0.0);
+  const auto& names = g1::sdkJointNames();
+  const auto leg = std::find(names.begin(), names.end(), "left_hip_pitch_joint") - names.begin();
+  const auto arm = std::find(names.begin(), names.end(), "left_elbow_joint") - names.begin();
+  config.damping[leg] = config.damping[arm] = 4.0;
+  g1::MujocoSim sat(config, model, policy, g1::StandupMode::Direct);
+  for (auto s : {leg, arm}) sat.data()->qvel[sat.bindings()[s].dof_adr] = 100.0;
+  sat.step(true);
+  mju_zero(sat.data()->qvel, sat.model()->nv);
+  sat.step(true);
+  const auto& e = sat.evaluation();
+  require(e.leg_saturated == 1 && e.leg_torque_samples == 24, "leg saturation counts exclude arms and include all steps");
+  near(e.peak_saturation_ratio, 2.0 / 29.0, 1e-12, "peak per-step saturation");
+  near(e.peak_torque_util, 1.0, 0, "post-clip max torque utilization");
+  std::cout << "PASS: one-shot horizontal velocity pushes and separate leg/peak torque metrics\n";
+}
+
+void testPayloadFrictionAndJson(const std::filesystem::path& root, const TempDirectory& temp) {
+  const auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  const auto model_path = (root / "assets/g1/scene_29dof_rough.xml").string();
+  const auto policy_path = (root / "policies/day1_smoke/exported/policy.onnx").string();
+  char error[1024]{};
+  const std::unique_ptr<mjModel, decltype(&mj_deleteModel)> nominal(
+      mj_loadXML(model_path.c_str(), nullptr, error, sizeof(error)), mj_deleteModel);
+  require(nominal != nullptr, error);
+  g1::StressOptions stress;
+  stress.payload_mass = 3.0;
+  stress.com_offset = {0.01, -0.02, 0.03};
+  stress.friction = 0.4;
+  stress.json_out = (temp.path / "result.json").string();
+  g1::MujocoSim sim(config, model_path, policy_path, g1::StandupMode::Direct, 0, stress);
+  const auto* m = sim.model();
+  auto* d = sim.data();
+  const int pelvis = mj_name2id(m, mjOBJ_BODY, "pelvis");
+  const int floor = mj_name2id(m, mjOBJ_GEOM, "floor");
+  require(pelvis >= 0 && floor >= 0, "test requires pelvis and floor");
+  near(m->body_mass[pelvis], nominal->body_mass[pelvis] + 3.0, 1e-12, "payload is on training-side pelvis");
+  const double mass_ratio = m->body_mass[pelvis] / nominal->body_mass[pelvis];
+  for (int i = 0; i < 3; ++i) {
+    near(m->body_inertia[3 * pelvis + i], nominal->body_inertia[3 * pelvis + i] * mass_ratio,
+         1e-12, "principal inertia scales with payload mass");
+    near(m->body_ipos[3 * pelvis + i], nominal->body_ipos[3 * pelvis + i] + stress.com_offset[i],
+         1e-12, "body-frame center of mass offset");
+  }
+  near(m->body_subtreemass[sim.pelvisBodyId()], nominal->body_subtreemass[sim.pelvisBodyId()] + 3.0, 1e-12,
+       "payload must update model constants");
+  const int step_geom = mj_name2id(m, mjOBJ_GEOM, "step_06cm");
+  require(step_geom >= 0, "fixed terrain stairtread");
+  int max_robot_priority = 0;
+  for (int g = 0; g < m->ngeom; ++g)
+    if (m->geom_bodyid[g] != 0) max_robot_priority = std::max(max_robot_priority, m->geom_priority[g]);
+  for (int g = 0; g < m->ngeom; ++g) {
+    if (m->geom_bodyid[g] == 0) {
+      near(m->geom_friction[3 * g], 0.4, 0, "every world geom uses the requested friction");
+      require(m->geom_priority[g] > max_robot_priority, "world geom priority must dominate every robot geom");
+    }
+  }
+  const int root_adr = sim.freeQposAdr();
+  const double standing = d->qpos[root_adr + 2] - *sim.soleClearance(0);
+  const double step_top = m->geom_pos[3 * step_geom + 2] + m->geom_size[3 * step_geom + 2];
+  const std::vector<mjtNum> q0(d->qpos, d->qpos + m->nq);
+  const auto place = [&](double x, double z) {
+    std::copy(q0.begin(), q0.end(), d->qpos);
+    d->qpos[root_adr] = x;
+    d->qpos[root_adr + 2] = z;
+    mju_zero(d->qvel, m->nv);
+    mj_forward(m, d);
+  };
+  place(0.0, standing);
+  for (std::size_t foot = 0; foot < 2; ++foot)
+    near(sim.soleClearance(foot).value(), 0.0, 0.002, "static both-foot sole clearance on floor");
+  place(4.6, standing + step_top - 0.001);
+  for (std::size_t foot = 0; foot < 2; ++foot)
+    near(sim.soleClearance(foot).value(), 0.0, 0.002, "sole clearance relative to tread, not world height");
+  bool touched_floor = false;
+  for (int i = 0; i < d->ncon; ++i) {
+    const auto& contact = d->contact[i];
+    if (contact.geom[0] != step_geom && contact.geom[1] != step_geom) continue;
+    touched_floor = true;
+    near(contact.friction[0], 0.4, 1e-12, "effective contact friction, first tangent");
+    near(contact.friction[1], 0.4, 1e-12, "effective contact friction, second tangent");
+  }
+  require(touched_floor && sim.footStance()[0] && sim.footStance()[1], "feet supported on a non-floor world geom");
+  mju_zero(d->efc_force, d->nefc);
+  require(!sim.footStance()[0] && !sim.footStance()[1], "geometric contacts below force threshold are not support");
+  sim.reset();
+  near(m->body_mass[pelvis], nominal->body_mass[pelvis] + 3.0, 1e-12, "reset must not add payload again");
+  for (const double lift : {-0.001, 0.04, 0.08, -0.001, 0.06, 0.09, -0.001}) {
+    place(4.6, standing + step_top + lift);
+    sim.step(true);
+    require(sim.state() == g1::State::RL_WALK, "short stress pose sequence must survive");
+  }
+  sim.printReport("duration_reached");
+  const auto json = YAML::LoadFile(stress.json_out);
+  require(json["termination"].as<std::string>() == "duration_reached", "JSON termination");
+  near(json["survival_s"].as<double>(), 7 * g1::kPhysicsDt, 1e-12, "JSON survival");
+  for (const char* key : {"rmse_vx", "rmse_vy", "rmse_wz", "onnx_mean_us", "onnx_p99_us",
+                         "peak_torque_sat_ratio", "mean_swing_foot_clearance_m", "mean_peak_swing_clearance_m",
+                         "max_foot_z_m", "push_impulse_ns", "leg_torque_sat_ratio", "peak_torque_util"})
+    require(std::isfinite(json[key].as<double>()), std::string("non-finite or missing JSON metric: ") + key);
+  const auto& eval = sim.evaluation();
+  require(eval.completed_swings == 4, "two distinct complete swing peaks for each foot");
+  near(json["mean_peak_swing_clearance_m"].as<double>(), 0.085, 0.002, "mean of the four individual swing peaks");
+  near(json["mean_swing_foot_clearance_m"].as<double>(), eval.swing_clearance_sum / eval.swing_samples,
+       1e-9, "JSON swing clearance");
+  near(json["max_foot_z_m"].as<double>(), *eval.max_foot_z, 1e-9, "JSON peak foot link height");
+  stress.json_out.clear();
+  stress.payload_body = "dummy";
+  g1::MujocoSim paired(config, makeModel(temp, false, true).string(), policy_path, g1::StandupMode::Direct, 0, stress);
+  const int dummy = mj_name2id(paired.model(), mjOBJ_BODY, "dummy");
+  require(dummy > 0 && paired.model()->npair == 1, "explicit pair and alternate payload body fixture");
+  near(paired.model()->body_mass[dummy], 4.0, 1e-12, "payload override selects the named body");
+  for (int i = 0; i < 3; ++i)
+    near(paired.data()->xipos[3 * dummy + i] - paired.data()->xpos[3 * dummy + i],
+         stress.com_offset[i], 1e-12, "alternate CoM also updates the inertial world pose");
+  near(paired.model()->pair_friction[0], 0.4, 0.0, "explicit pair first sliding tangent");
+  near(paired.model()->pair_friction[1], 0.4, 0.0, "explicit pair second sliding tangent");
+  near(paired.model()->pair_friction[2], 0.005, 0.0, "explicit pair torsional friction is preserved");
+  std::cout << "PASS: pelvis payload mass/inertia/CoM, world friction, force-based stance, static sole and swing peak metrics\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -269,6 +480,9 @@ int main(int argc, char** argv) {
     testConfig(root, temp);
     testPhysics(root, temp);
     testHarness(root);
+    testDelayAndPush(root, temp);
+    testVelocityPushAndSaturation(root, temp);
+    testPayloadFrictionAndJson(root, temp);
     std::cout << "All simulation contracts PASSED\n";
     return 0;
   } catch (const std::exception& error) {

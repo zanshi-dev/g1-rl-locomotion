@@ -210,8 +210,9 @@ class TerminationsCfg:
 
 @configclass
 class CurriculumCfg:
-    terrain_levels = CurriculumTermCfg(func=curriculums.terrain_levels, params={"command_name": "base_velocity"})
-    command_levels = CurriculumTermCfg(func=curriculums.command_levels, params={"command_name": "base_velocity"})
+    terrain_levels = CurriculumTermCfg(func=curriculums.terrain_levels)
+    cmd_level_xy = CurriculumTermCfg(func=curriculums.cmd_level_xy, params={"command_name": "base_velocity"})
+    cmd_level_yaw = CurriculumTermCfg(func=curriculums.cmd_level_yaw, params={"command_name": "base_velocity"})
 
 
 @configclass
