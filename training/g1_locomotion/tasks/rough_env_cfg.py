@@ -146,7 +146,7 @@ class ActionsCfg:
 class EventsCfg:
     # PhysX 质量/惯量/CoM 和材质缓冲在 CPU 上，只允许在启动时写入。
     payload = EventTermCfg(func=events.randomize_payload, mode="startup",
-                           params={"asset_cfg": SceneEntityCfg("robot", body_names=["pelvis"])})
+                           params={"asset_cfg": SceneEntityCfg("robot", body_names=["torso_link"])})
     friction = EventTermCfg(func=events.randomize_friction, mode="startup",
                             params={"asset_cfg": SceneEntityCfg("robot")})
     reset_base = EventTermCfg(func=core.reset_root_state_uniform, mode="reset",

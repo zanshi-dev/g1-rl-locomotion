@@ -20,24 +20,24 @@ def randomize_payload(env, env_ids, asset_cfg: SceneEntityCfg):
     """Sample per-environment mass and CoM once at startup using PhysX CPU buffers."""
     asset = env.scene[asset_cfg.name]
     ids = torch.arange(env.num_envs, device="cpu") if env_ids is None else env_ids.cpu()
-    (pelvis,) = asset_cfg.body_ids
+    (body_id,) = asset_cfg.body_ids
     view = asset.root_physx_view
-    nominal = asset.data.default_mass[ids, pelvis]
+    nominal = asset.data.default_mass[ids, body_id]
     delta = torch.empty(len(ids), device="cpu").uniform_(-2.0, 4.0)
     masses = view.get_masses()
-    masses[ids, pelvis] = (nominal + delta).clamp_min(0.01)
+    masses[ids, body_id] = (nominal + delta).clamp_min(0.01)
     view.set_masses(masses, ids)
     inertias = view.get_inertias()
-    inertias[ids, pelvis] = asset.data.default_inertia[ids, pelvis] * (masses[ids, pelvis] / nominal)[:, None]
+    inertias[ids, body_id] = asset.data.default_inertia[ids, body_id] * (masses[ids, body_id] / nominal)[:, None]
     view.set_inertias(inertias, ids)
 
     com = view.get_coms().clone()
     offset = torch.empty(len(ids), 3, device="cpu").uniform_(-0.03, 0.03)
-    com[ids, pelvis, :3] += offset
+    com[ids, body_id, :3] += offset
     view.set_coms(com, ids)
     cache = dr_parameters(env)
     gpu_ids = ids.to(env.device)
-    cache[gpu_ids, 0] = (masses[ids, pelvis] - nominal).to(env.device)
+    cache[gpu_ids, 0] = (masses[ids, body_id] - nominal).to(env.device)
     cache[gpu_ids, 1:4] = offset.to(env.device)
 
 

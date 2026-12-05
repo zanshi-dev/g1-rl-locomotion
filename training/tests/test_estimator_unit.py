@@ -174,6 +174,14 @@ def test_reset_ranges_and_env_ablations():
         "x": (-0.5, 0.5), "y": (-0.5, 0.5), "yaw": (-3.14, 3.14),
     }
     assert event_params("reset_robot_joints")["position_range"] == (0.9, 1.1)
+    events_field = next(node for node in class_cfg(ROUGH_CFG, "RoughEnvCfg").body
+                        if isinstance(node, ast.AnnAssign) and node.target.id == "events")
+    assert ast.unparse(events_field.value) == "EventsCfg()"
+    payload = eval(compile(ast.Expression(terms["payload"]), str(ROUGH_CFG), "eval"), {
+        "EventTermCfg": NS, "events": NS(randomize_payload="randomize_payload"),
+        "SceneEntityCfg": lambda name, **kwargs: NS(name=name, **kwargs),
+    })
+    assert payload.params["asset_cfg"].body_names == ["torso_link"]
 
     events = NS(
         payload=object(), friction=object(), reset_gains=object(), push=object(),
@@ -223,6 +231,7 @@ def test_reset_ranges_and_env_ablations():
         assert variant.events.reset_base.params == full.events.reset_base.params
         assert variant.events.reset_robot_joints.params == full.events.reset_robot_joints.params
         if task == "NoDR":
+            assert variant.events.payload is None
             assert not variant.observations.policy.enable_corruption
             assert all((cfg.min_delay, cfg.max_delay) == (0, 0) for cfg in variant.scene.robot.actuators.values())
 
@@ -292,26 +301,65 @@ def test_terrain_levels_uses_whole_episode_path_and_actual_fall(curriculum):
     torch.testing.assert_close(env.ep_cmd_dist[4], torch.tensor(1.0), atol=1e-4, rtol=0)
 
 
-@pytest.mark.parametrize("xy,yaw,want", [(0.8, 0.62, (1, 0)), (0.76, 0.67, (0, 1))])
-def test_command_curriculum_accumulates_async_resets_independently(curriculum, xy, yaw, want):
-    registration = class_cfg(ROUGH_CFG, "CurriculumCfg")
-    assert {node.targets[0].id for node in registration.body} == {"terrain_levels", "cmd_level_xy", "cmd_level_yaw"}
-    steps = torch.full((400,), 500)  # 恰好等于半回合，也必须累计。
+def command_curriculum_env(steps, terminated, xy, yaw):
     ranges = NS(**dict(zip(COMMAND_AXES, COMMAND_START)))
     term = NS(cfg=NS(ranges=ranges, limit_ranges=NS(**dict(zip(COMMAND_AXES, COMMAND_MAX)))))
     env = NS(command_manager=NS(get_term=lambda _: term), episode_length_buf=steps, step_dt=0.02,
              max_episode_length_s=20.0, max_episode_length=1000,
-             reward_manager=tracking_rewards(steps * 0.02, xy, yaw))
+             termination_manager=NS(terminated=terminated), reward_manager=tracking_rewards(steps * 0.02, xy, yaw))
+    return env, ranges
+
+
+@pytest.mark.parametrize("xy,yaw,want", [(0.8, 0.59, (1, 0)), (0.76, 0.62, (0, 1))])
+def test_command_curriculum_accumulates_async_resets_independently(curriculum, xy, yaw, want):
+    registration = class_cfg(ROUGH_CFG, "CurriculumCfg")
+    assert {node.targets[0].id for node in registration.body} == {"terrain_levels", "cmd_level_xy", "cmd_level_yaw"}
+    steps = torch.full((400,), 500)  # 恰好等于半回合，也必须累计。
+    env, ranges = command_curriculum_env(steps, torch.zeros(400, dtype=torch.bool), xy, yaw)
     for batch in range(100):
-        env.common_step_counter = 500 + batch
+        env.common_step_counter = 936 + batch
         ids = torch.arange(4 * batch, 4 * (batch + 1))
         levels = (curriculum.cmd_level_xy(env, ids, "base_velocity"),
                   curriculum.cmd_level_yaw(env, ids, "base_velocity"))
-        assert levels == ((0, 0) if batch < 63 else want)
-    assert env.g1_command_last_check == 563
-    assert env.g1_command_stats[2].item() == 144
+        assert levels == ((0, 0) if batch < 64 else want)
+    assert env.g1_command_last_check == 1000
+    assert env.g1_command_stats[2:].tolist() == [140, 140, 140]
     assert ranges.lin_vel_x == pytest.approx((-0.35, 0.57) if want[0] else COMMAND_START[0])
+    assert ranges.lin_vel_y == pytest.approx((-0.23, 0.23) if want[0] else COMMAND_START[1])
     assert ranges.ang_vel_z == pytest.approx((-0.55, 0.55) if want[1] else COMMAND_START[2])
+
+
+@pytest.mark.parametrize("batch_size", [256, 512])
+def test_command_curriculum_clears_windows_with_early_falls(curriculum, batch_size):
+    ids = torch.arange(batch_size)
+    fell = ids < batch_size // 2
+    steps = torch.where(fell, 100, 500)
+    env, ranges = command_curriculum_env(steps, fell, 0.95, 0.95)
+
+    env.common_step_counter = 1000
+    assert curriculum.cmd_level_xy(env, ids, "base_velocity") == 0
+    assert curriculum.cmd_level_yaw(env, ids, "base_velocity") == 0
+    assert env.g1_command_last_check == 1000
+    assert env.g1_command_stats.tolist() == [0.0] * 5
+    assert tuple(vars(ranges).values()) == COMMAND_START
+
+
+def test_command_curriculum_excludes_initial_resets(curriculum):
+    ids = torch.arange(257)
+    steps = torch.zeros_like(ids)
+    env, _ = command_curriculum_env(steps, torch.zeros(257, dtype=torch.bool), 0.95, 0.95)
+
+    env.common_step_counter = 0
+    assert curriculum.cmd_level_xy(env, ids, "base_velocity") == 0
+    assert curriculum.cmd_level_yaw(env, ids, "base_velocity") == 0
+    assert env.g1_command_stats.tolist() == [0.0] * 5
+
+    env.common_step_counter = 1000
+    steps[-1] = 1
+    assert curriculum.cmd_level_xy(env, ids, "base_velocity") == 0
+    assert curriculum.cmd_level_yaw(env, ids, "base_velocity") == 0
+    assert env.g1_command_stats.tolist() == [0.0, 0.0, 0.0, 1.0, 1.0]
+    assert not hasattr(env, "g1_command_last_check")
 
 
 def test_push_velocity_is_horizontal_and_cache_matches():

@@ -33,7 +33,7 @@ def cases():
     ):
         yield Case("M1", name, 10.0, command)
     for name, options in (
-        ("payload", ("--payload-mass", "3.5")),
+        ("payload", ("--payload-mass", "3.5", "--payload-body", "torso_link")),
         ("friction", ("--friction", "0.35")),
         ("kp", ("--kp-scale", "0.85")),
         ("delay_10ms", ("--action-delay-ms", "10")),

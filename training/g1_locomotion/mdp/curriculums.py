@@ -55,24 +55,34 @@ def _update_command_levels(env, env_ids, command_name):
     if levels == (10, 10):
         return
     last_check = getattr(env, "g1_command_last_check", 0)
-    elapsed = env.episode_length_buf[env_ids] * env.step_dt
-    valid = elapsed >= env.max_episode_length_s * 0.5
+    episode_steps = env.episode_length_buf[env_ids]
+    elapsed = episode_steps * env.step_dt
+    active = episode_steps > 0
+    valid = active & (elapsed >= env.max_episode_length_s * 0.5)
+    # 早摔回合仍计入存活率分母，初始化重置不计入。
+    survived = active & (~env.termination_manager.terminated[env_ids])
     if not hasattr(env, "g1_command_stats"):
         with torch.inference_mode(False):
-            env.g1_command_stats = elapsed.new_zeros(3)
+            env.g1_command_stats = elapsed.new_zeros(5)
     xy = _tracking_score(env, env_ids, elapsed, "track_lin_vel_xy")
     yaw = _tracking_score(env, env_ids, elapsed, "track_ang_vel_z")
     stats = env.g1_command_stats
-    stats.add_(torch.stack((torch.where(valid, xy, 0.0).sum(), torch.where(valid, yaw, 0.0).sum(), valid.sum())))
-    if step - last_check < env.max_episode_length // 2:
+    stats.add_(torch.stack((
+        torch.where(valid, xy, 0.0).sum(), torch.where(valid, yaw, 0.0).sum(),
+        valid.sum(), survived.sum(), active.sum(),
+    )))
+    if step - last_check < env.max_episode_length:
         return
-    xy_sum, yaw_sum, count = stats.tolist()
-    if count < 256:
+    xy_sum, yaw_sum, valid_count, survived_count, active_count = stats.tolist()
+    if active_count < 256:
         return
+    # 每次评估结束即清窗，未通过门槛的回合不进入下一窗口。
     env.g1_command_last_check = step
     stats.zero_()
-    env.cmd_level_xy = min(10, levels[0] + int(xy_sum / count >= 0.78))
-    env.cmd_level_yaw = min(10, levels[1] + int(yaw_sum / count >= 0.65))
+    if valid_count < 256 or survived_count / active_count < 0.75:
+        return
+    env.cmd_level_xy = min(10, levels[0] + int(xy_sum / valid_count >= 0.78))
+    env.cmd_level_yaw = min(10, levels[1] + int(yaw_sum / valid_count >= 0.60))
     term = env.command_manager.get_term(command_name)
     for i, (axis, start) in enumerate(zip(COMMAND_AXES, COMMAND_START, strict=True)):
         level = env.cmd_level_xy if i < 2 else env.cmd_level_yaw
