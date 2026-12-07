@@ -1,10 +1,10 @@
-# G1 Rough Locomotion
+# Unitree G1 RL Locomotion
 
-Unitree G1 29-DoF 粗糙地形速度跟踪。云端训练全向策略，单文件 ONNX 在本地 CPU 上闭环运行，使用同一套 M1/M2/M3 工况比较五个独立重训策略。验证范围为 Isaac Lab 训练与 MuJoCo Sim2Sim，所有演示均来自 C++ 部署管线。
+Unitree G1 29-DoF 人形机器人强化学习运动控制。基于 Isaac Lab、PPO、非对称 Actor-Critic 与 HIMLoco 风格速度估计器，实现全向速度跟踪、粗糙地形盲走和扰动鲁棒性控制。通过 C++17 + ONNX Runtime 完成 MuJoCo Sim2Sim 闭环部署，包含五组独立训练策略、四组受控消融及 65 项仿真评测。所有演示均来自 C++ 部署管线。
 
 https://github.com/user-attachments/assets/68a701ac-ef27-4a06-bd1f-d8b549a3b135
 
-[打开完整演示视频](https://github.com/user-attachments/assets/68a701ac-ef27-4a06-bd1f-d8b549a3b135)
+[下载原画质演示视频（Release）](https://github.com/zanshi-dev/g1-rl-locomotion/releases/tag/v1.1.0)
 
 <table>
   <tr>
