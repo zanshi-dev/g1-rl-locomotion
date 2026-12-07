@@ -10,7 +10,8 @@
 namespace {
 void usage() {
   std::cout << "Usage: g1_sim2sim --model MODEL.xml --policy POLICY.onnx --config deploy.yaml\n"
-            << "                   [--headless | --gui] [--duration SECONDS] [--cmd VX VY WZ]\n"
+            << "                   [--headless | --gui | --record OUT.mp4] [--duration SECONDS]\n"
+            << "                   [--cmd VX VY WZ] [--cmd-script '0:0.5,0,0;3:estop']\n"
             << "                   [--standup-mode harness|direct] [--debug-ticks N]\n"
             << "                   [--payload-mass KG] [--friction MU] [--kp-scale F] [--kd-scale F]\n"
             << "                   [--payload-body NAME] [--com-offset X Y Z]\n"
@@ -19,7 +20,9 @@ void usage() {
             << "Headless defaults to direct (RL_WALK at t=0) and an 8 s walk.\n"
             << "GUI defaults to harness (1 s STAND_UP, then wait for Enter) and unlimited duration.\n"
             << "Debug ticks print the first N policy calls (default 0).\n"
-            << "Periodic pushes are headless only; interval defaults to 3 s, duration to 0.15 s.\n"
+            << "Record uses a hidden GLFW context at 720p/50 fps. Duration is total simulated time.\n"
+            << "Record scripts use absolute simulation times in 20 ms increments.\n"
+            << "Periodic pushes are available in headless and record modes.\n"
             << "Exit codes: 0=completed, 1=error, 2=E_STOP/fall. Paths are relative to cwd.\n";
 }
 double number(const std::string& text) {
@@ -40,7 +43,7 @@ std::size_t ticks(const std::string& count, const std::string& flag) {
 
 int main(int argc, char** argv) {
   try {
-    std::string model, policy, config;
+    std::string model, policy, config, recording, command_script;
     bool gui = false, mode_set = false, duration_set = false;
     double duration = 8.0;
     std::optional<g1::StandupMode> standup_mode;
@@ -63,6 +66,9 @@ int main(int argc, char** argv) {
         if (duration <= 0.0) throw std::invalid_argument("duration must be positive");
       } else if (arg == "--cmd") {
         for (double& value : command) value = number(next());
+      } else if (arg == "--cmd-script") {
+        command_script = next();
+        if (command_script.empty()) throw std::invalid_argument("--cmd-script must be nonempty");
       } else if (arg == "--standup-mode") {
         const auto mode = next();
         if (mode == "harness") standup_mode = g1::StandupMode::Harness;
@@ -95,10 +101,14 @@ int main(int argc, char** argv) {
       } else if (arg == "--json-out") {
         stress.json_out = next();
         if (stress.json_out.empty()) throw std::invalid_argument("--json-out must be a nonempty path");
-      } else if (arg == "--gui" || arg == "--headless") {
-        if (mode_set) throw std::invalid_argument("choose --gui or --headless exactly once");
+      } else if (arg == "--gui" || arg == "--headless" || arg == "--record") {
+        if (mode_set) throw std::invalid_argument("choose one of --gui, --headless or --record");
         mode_set = true;
         gui = arg == "--gui";
+        if (arg == "--record") {
+          recording = next();
+          if (recording.empty()) throw std::invalid_argument("--record must be a nonempty path");
+        }
       } else throw std::invalid_argument("unknown argument: " + arg);
     }
     if (model.empty() || policy.empty() || config.empty()) {
@@ -106,11 +116,14 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("--model, --policy and --config are required");
     }
     if (gui && (stress.push_force != 0.0 || stress.push_dv != 0.0))
-      throw std::invalid_argument("periodic pushes require --headless");
+      throw std::invalid_argument("periodic pushes require --headless or --record");
+    if (recording.empty() && !command_script.empty())
+      throw std::invalid_argument("--cmd-script requires --record");
     const auto mode = standup_mode.value_or(gui ? g1::StandupMode::Harness : g1::StandupMode::Direct);
     g1::MujocoSim sim(g1::DeployConfig::load(config), model, policy, mode, debug_ticks, stress);
     sim.setCommand(command);
     if (sim.command() != command) std::cout << "Command clipped to configured base_velocity ranges\n";
+    if (!recording.empty()) return sim.runRecording(duration, recording, command_script);
     return gui ? sim.runGui(duration_set ? duration : 0.0) : sim.runHeadless(duration);
   } catch (const std::exception& error) {
     std::cerr << "Error: " << error.what() << '\n';

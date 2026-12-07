@@ -24,7 +24,7 @@ target_include_directories(g1_policy PUBLIC include)
 target_include_directories(g1_policy SYSTEM PUBLIC "${ONNXRUNTIME_INCLUDE_DIR}")
 target_link_libraries(g1_policy PUBLIC "${ONNXRUNTIME_LIBRARY}")
 
-add_library(g1_sim src/deploy_config.cpp src/mujoco_sim.cpp)
+add_library(g1_sim src/deploy_config.cpp src/mujoco_sim.cpp src/recording.cpp)
 target_include_directories(g1_sim PUBLIC include)
 target_include_directories(g1_sim SYSTEM PUBLIC "${MUJOCO_INCLUDE_DIR}")
 target_link_libraries(g1_sim PUBLIC g1_policy "${MUJOCO_LIBRARY}" yaml-cpp Eigen3::Eigen glfw OpenGL::GL)

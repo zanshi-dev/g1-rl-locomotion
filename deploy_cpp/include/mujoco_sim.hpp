@@ -62,6 +62,7 @@ class MujocoSim {
   void step(bool headless);
   int runHeadless(double duration);
   int runGui(double duration);
+  int runRecording(double duration, const std::string& output, const std::string& command_script);
   void printReport(const std::string& reason) const;
 
   State state() const { return state_; }

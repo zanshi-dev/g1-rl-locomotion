@@ -7,5 +7,6 @@ deploy_cpp/third_party/
 /policies/**/*.tar.gz
 /policies/**/events.out.tfevents.*
 logs/
+/media/
 __pycache__/
 .ref_api/

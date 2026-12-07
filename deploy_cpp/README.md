@@ -59,6 +59,21 @@ GUI 按墙钟时间推进物理，渲染卡顿时会降低仿真实时率，但�
 
 命令速度按 YAML 的 `commands.base_velocity.ranges` 限幅。
 
+## 离屏录制
+
+`--record` 通过隐藏 GLFW 窗口使用 MuJoCo 的离屏缓冲，需要 WSLg、X11 或 Xvfb 以及带 libx264 的 FFmpeg。默认从 direct 姿态开始，`--duration` 表示包括起立和急停在内的仿真时长。每 10 个物理步读回一帧，按 1280×720、50 fps 写入 MP4。
+
+```bash
+run=logs/full_v2_seed42
+deploy_cpp/build/g1_sim2sim --model assets/g1/scene_29dof.xml \
+  --policy "$run/exported/policy.onnx" --config "$run/params/deploy.yaml" \
+  --record /tmp/g1_walk.mp4 --duration 6 --standup-mode harness \
+  --cmd-script '1:0.5,0,0;3:0,0.3,0;5:estop'
+bash scripts/record_demo.sh
+```
+
+指令脚本以 reset 后的仿真秒数为时钟，时刻须严格递增并对齐 20 ms，`estop` 可作为末项。脚本急停后继续录制纯阻尼阶段，正常收尾时退出码为 0。摔倒同样录到指定时长，退出码为 2。合成脚本读取 Stage 4 Benchmark 与本地策略导出，使用 Noto Sans CJK SC（Ubuntu 包 `fonts-noto-cjk`）烧录字幕，在 `media/` 写入 75 秒修正版、两张 GIF 和三个消融候选。
+
 ## 真实资产核验与索引约定
 
 当前 `day1_smoke/params/deploy.yaml` 中：
@@ -101,7 +116,7 @@ Kp/Kd、名称及 MuJoCo 绑定表按 SDK 下标 s；默认角度、动作 scale
 机身四元数使用 MuJoCo 的 wxyz，重力和世界系 freejoint 线速度通过共轭旋转到机身系；
 freejoint qvel 的后三维已经是机身系角速度，直接读取。
 Actor 只接收上述六项，不包含实际线速度。
-摔倒条件为 `acos(clamp(-projected_gravity.z,-1,1))>1.05` 或 pelvis 世界高度 `<0.35`，
+摔倒条件为 `acos(clamp(-projected_gravity.z,-1,1))>1.05` 或 pelvis 距下方地形的高度 `<0.35`，
 因此 yaw 不会造成误判。物理步后调用 `mj_forward` 同步姿态和速度对应的运动学状态。
 
 500 Hz 显式 PD 只有一层：
