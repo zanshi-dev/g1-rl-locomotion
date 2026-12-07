@@ -86,6 +86,28 @@ deploy_cpp/build/g1_sim2sim --model assets/g1/scene_29dof.xml \
 
 GUI 默认吊带辅助起立。按 Enter 进入 `RL_WALK`，W/S、A/D、Q/E 调整 vx/vy/wz，Space 将速度指令归零，P 施加 +Y 方向 100 N、0.15 s 的骨盆推扰，Backspace 进入仅关节阻尼的 `E_STOP`，R 重置。
 
+### 下载预训练策略
+
+五组预训练 ONNX 策略及配套部署配置已发布至 [v1.1.0 Release](https://github.com/zanshi-dev/g1-rl-locomotion/releases/tag/v1.1.0)。
+模型压缩包约 7.05 MiB，无需重新训练。
+
+```bash
+bash scripts/download_policies.sh
+```
+
+下载脚本自动校验 SHA-256，将模型安装至 `logs/` 下对应目录，不会覆盖已有训练产物。
+
+按照 [C++ 部署说明](deploy_cpp/README.md) 完成构建后，可直接运行 Full 策略：
+
+```bash
+deploy_cpp/build/g1_sim2sim \
+    --model assets/g1/scene_29dof.xml \
+    --policy logs/full_v2_seed42/exported/policy.onnx \
+    --config logs/full_v2_seed42/params/deploy.yaml \
+    --duration 10 \
+    --cmd 0.5 0 0
+```
+
 ### 演示视频
 
 完成上述 C++ 构建并准备 `logs/{full,nodr,noclearance}_v2_seed42/` 的三组预训练导出。录制需要带 `libx264`、`drawtext` 的 FFmpeg、ffprobe、Fontconfig 和 Noto Sans CJK SC（Ubuntu 包 `fonts-noto-cjk`）。隐藏 GLFW 窗口需要可用的 OpenGL 显示上下文，可使用 WSLg、X11 或 Xvfb（如 `xvfb-run -a bash scripts/record_demo.sh`）。
