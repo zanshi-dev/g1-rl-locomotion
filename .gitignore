@@ -1,8 +1,11 @@
 build/
 deploy_cpp/build/
 deploy_cpp/third_party/
+/.venv/
 *.onnx
 *.pt
+/policies/**/*.tar.gz
+/policies/**/events.out.tfevents.*
 logs/
 __pycache__/
 .ref_api/
