@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/68a701ac-ef27-4a06-bd1f-d8b549a3b135
 - **课程**。地形课程积分全回合机身 XY 速率和指令速率，以路程比、速度跟踪与实际摔倒状态升降级。指令课程跨 reset 批次累计，每满 1000 步且至少 256 个实际回合才评估。晋级要求至少 256 个半回合样本、75% 存活率，XY/Yaw 得分门槛分别为 0.78/0.60。
 - **跨引擎契约**。Policy 序目标关节通过 `s = joint_ids_map[p]` 对齐 SDK 序 Kp/Kd，MuJoCo 用 `mj_name2id` 解析实际地址。跟踪误差使用机身系速度。摔倒条件为重力投影倾角大于 1.05 rad，或骨盆距下方地形小于 0.35 m，倾角与 Yaw 解耦。训练与 M2 负载工况均选 `torso_link`。
 
-## Stage 4 消融
+## 消融实验与性能评估
 
 五组均在干净的 `2b32040` 工作树上独立重训。Full 末轮地形等级 6.31、XY 等级 10，线速度估计 XYZ RMSE 为 0.126 / 0.095 / 0.105 m/s。Symmetric 的 XY 等级停在 2，其余四组达到 10。训练曲线来自原始 TensorBoard，其中 NoClearance 的回报定义少一项抬脚奖励。
 
@@ -170,3 +170,10 @@ python3 scripts/eval_matrix.py --output-dir "$eval_dir" "${args[@]}"
 ## 第三方资产
 
 G1 MJCF、网格与配套图像来自 Unitree Robotics 的 `unitree_mujoco`。本地粗糙地形场景通过 MJCF include 引用该模型。 [上游 G1 资产](https://github.com/unitreerobotics/unitree_mujoco/tree/1eb6642e3f3fdfb7fb13a9794fd6a2dd93ea0e7d/unitree_robots/g1) · [随附的上游许可证](assets/g1/LICENSE)
+
+## 开源许可
+
+- 原创代码及文档：[Apache-2.0](LICENSE)。
+- 预训练策略：[Apache-2.0](docs/MODEL_LICENSE.txt)。
+- Unitree G1 资产：[BSD-3-Clause](assets/g1/LICENSE)。
+- 第三方资产及依赖说明：[Third-Party Notices](THIRD_PARTY_NOTICES.md)。
