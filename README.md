@@ -23,32 +23,9 @@ https://github.com/user-attachments/assets/68a701ac-ef27-4a06-bd1f-d8b549a3b135
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-  subgraph train["云端训练 · Isaac Lab v2.3.0 · PhysX 200 Hz"]
-    env["并行环境"] --> hist["本体感知与指令历史 · 96 × 5"]
-    hist --> est["HIMLoco 风格估计器"]
-    hist -->|最新帧| actor["Actor"]
-    est -->|"detach(v_hat) + z"| actor
-    env -.->|机身速度监督| est
-    env --> priv["210 维观测 · 含特权信息"]
-    priv --> critic["Critic"]
-    actor --> ppo["RSL-RL 3.0.1 · PPO"]
-    critic --> ppo
-  end
-  actor --> export["PyTorch 导出 · policy.onnx + deploy.yaml"]
-  subgraph deploy["本地闭环 · C++17 MuJoCo Sim2Sim"]
-    mj["MuJoCo · 500 Hz"] --> obs["本体观测缓冲"]
-    obs --> ort["ONNX Runtime CPU · 50 Hz"]
-    ort --> pd["显式 PD 与力矩限幅 · 500 Hz"]
-    pd --> mj
-    cmd["GUI 按键 / --cmd-script"] --> fsm["FSM 与速度指令"]
-    fsm --> obs
-    fsm --> pd
-    mj --> rec["--record · 50 fps 离屏录制"]
-  end
-  export --> ort
-```
+![System Architecture](docs/figures/fig0_system_architecture.svg)
+
+*Isaac Lab 并行训练、ONNX 策略导出与 C++17 MuJoCo Sim2Sim 闭环部署。*
 
 ## 算法与物理对齐
 
