@@ -475,7 +475,7 @@ def test_term_major_latest_frames():
 
 
 def test_registry_and_deploy_joint_index_spaces():
-    assert set(TASKS) == {"Full", "NoEstimator", "Symmetric", "NoDR", "NoClearance", "FlatDebug"}
+    assert set(TASKS) == {"Full", "NoEstimator", "Symmetric", "NoDR", "NoClearance", "FlatDebug", "BaselineV2"}
     for variant in TASKS:
         spec = gym.spec(f"G1-Locomotion-Rough-{variant}-v0")
         assert spec.entry_point == "isaaclab.envs:ManagerBasedRLEnv"

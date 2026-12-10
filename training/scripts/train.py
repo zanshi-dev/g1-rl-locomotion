@@ -74,14 +74,14 @@ def main():
 
         import g1_locomotion.tasks  # noqa: F401
         from g1_locomotion.algos.estimator_runner import EstimatorRunner
-        from g1_locomotion.assets.g1_explicit import G1_URDF
         from g1_locomotion.utils.export_deploy import export_deploy
 
-        if not G1_URDF.is_file():
-            raise FileNotFoundError(f"Set UNITREE_ROS_DIR to the Unitree ROS checkout. Missing {G1_URDF}")
         spec = gym.spec(args.task)
         env_cfg = _load_entry_point(spec.kwargs["env_cfg_entry_point"])
         agent_cfg = _load_entry_point(spec.kwargs["rsl_rl_cfg_entry_point"])
+        urdf = Path(env_cfg.scene.robot.spawn.asset_path)
+        if not urdf.is_file():
+            raise FileNotFoundError(f"{args.task} robot URDF missing at {urdf}")
         if args.num_envs is not None:
             env_cfg.scene.num_envs = args.num_envs
         if args.seed is not None:

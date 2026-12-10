@@ -1,5 +1,6 @@
 """Export the C++ deployment contract, with a simulator-free ONNX path."""
 
+import math
 from pathlib import Path
 import tempfile
 
@@ -112,6 +113,32 @@ def export_onnx(policy, path):
     return difference
 
 
+def _motor_envelope(robot):
+    sdk_names = set(SDK_JOINT_NAMES)
+    motor_limits = {}
+    for actuator in getattr(robot, "actuators", {}).values():
+        stall = getattr(actuator.cfg, "saturation_effort", None)
+        configured_speed = getattr(actuator.cfg, "velocity_limit", None)
+        if stall is None or configured_speed is None:
+            continue
+        names = actuator.joint_names
+        speeds = ([configured_speed] * len(names) if isinstance(configured_speed, (int, float))
+                  else actuator.velocity_limit[0].detach().cpu().tolist())
+        for name, speed in zip(names, speeds, strict=True):
+            if name not in sdk_names:
+                continue
+            if name in motor_limits or not all(math.isfinite(value) and value > 0.0 for value in (speed, stall)):
+                return {}
+            motor_limits[name] = (float(speed), float(stall))
+    # C++ 启用包络需要两份完整且同为 SDK 序的数组。
+    if motor_limits.keys() != sdk_names:
+        return {}
+    return {
+        "velocity_limit": [motor_limits[name][0] for name in SDK_JOINT_NAMES],
+        "saturation_effort": [motor_limits[name][1] for name in SDK_JOINT_NAMES],
+    }
+
+
 def deploy_config(env):
     robot = env.scene["robot"]
     sim_index = {name: index for index, name in enumerate(robot.joint_names)}
@@ -162,6 +189,7 @@ def deploy_config(env):
                                             "scale": action_values(action._scale),
                                             "offset": action_values(action._offset), "clip": action_clip}},
         "observations": observations,
+        **_motor_envelope(robot),
     }
 
 

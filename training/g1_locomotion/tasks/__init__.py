@@ -9,6 +9,7 @@ TASKS = {
     "NoDR": ("ablation_cfgs:NoDREnvCfg", "FullAgentCfg"),
     "NoClearance": ("ablation_cfgs:NoClearanceEnvCfg", "FullAgentCfg"),
     "FlatDebug": ("ablation_cfgs:FlatDebugEnvCfg", "FlatDebugAgentCfg"),
+    "BaselineV2": ("v2_cfgs:RoughBaselineV2EnvCfg", "RoughBaselineV2RunnerCfg"),
 }
 
 for variant, (env_cfg, agent_cfg) in TASKS.items():

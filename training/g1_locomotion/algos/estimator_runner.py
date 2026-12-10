@@ -6,7 +6,7 @@ from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic, resolve_rnd_config
 from rsl_rl.runners import OnPolicyRunner
 
-from g1_locomotion.contracts import CRITIC_DIM, ESTIMATOR_GT_DIM, JOINT_DIM, POLICY_DIM
+from g1_locomotion.contracts import CRITIC_DIM, CRITIC_DIM_V2, ESTIMATOR_GT_DIM, JOINT_DIM, POLICY_DIM
 from .estimator_actor_critic import EstimatorActorCritic
 from .estimator_ppo import EstimatorPPO
 
@@ -27,22 +27,22 @@ class EstimatorRunner(OnPolicyRunner):
         if (policy_type is EstimatorActorCritic) != (algorithm_type is EstimatorPPO):
             raise ValueError("EstimatorActorCritic and EstimatorPPO must be enabled together")
         critic_group = groups["critic"][0]
-        dims = {"policy": POLICY_DIM}
+        dims = {"policy": (POLICY_DIM,)}
         if critic_group == "critic":
-            dims["critic"] = CRITIC_DIM
+            dims["critic"] = (CRITIC_DIM, CRITIC_DIM_V2)
         if policy_type is EstimatorActorCritic:
             if critic_group != "critic":
                 raise ValueError("EstimatorActorCritic requires the privileged critic group")
-            dims["estimator_gt"] = ESTIMATOR_GT_DIM
-        for group, width in dims.items():
+            dims["estimator_gt"] = (ESTIMATOR_GT_DIM,)
+        for group, widths in dims.items():
             value = obs.get(group)
-            if value is None or value.ndim != 2 or value.shape[-1] != width:
-                raise ValueError(f"Expected {group} [num_envs,{width}]")
+            if value is None or value.ndim != 2 or value.shape[-1] not in widths:
+                raise ValueError(f"Expected {group} [num_envs, width] with width in {widths}")
         policy = policy_type(obs, groups, self.env.num_actions, **policy_cfg)
         alg = algorithm_type(policy, device=self.device, multi_gpu_cfg=self.multi_gpu_cfg, **algorithm_cfg)
         alg.init_storage("rl", self.env.num_envs, self.num_steps_per_env, obs, [self.env.num_actions])
         self.export_config = {"policy_class": policy_name, "policy_kwargs": policy_cfg,
-                              "critic_dim": dims[critic_group], "obs_groups": deepcopy(groups)}
+                              "critic_dim": obs[critic_group].shape[-1], "obs_groups": deepcopy(groups)}
         return alg
 
     def save(self, path, infos=None):

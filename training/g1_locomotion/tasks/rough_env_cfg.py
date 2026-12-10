@@ -125,6 +125,14 @@ class LocomotionSceneCfg(InteractiveSceneCfg):
 
 
 @configclass
+class LocomotionV2SceneCfg(LocomotionSceneCfg):
+    # BaselineV2 使用显式 xy 展平顺序，保留 v1 自定义 99 射线布局。
+    height_scanner = LocomotionSceneCfg.height_scanner.replace(
+        pattern_cfg=patterns.GridPatternCfg(size=(1.0, 0.8), resolution=0.1, ordering="xy"),
+    )
+
+
+@configclass
 class CommandsCfg:
     base_velocity = curriculums.CurriculumVelocityCommandCfg(
         asset_name="robot", resampling_time_range=(5.0, 10.0), rel_standing_envs=0.05, heading_command=False,

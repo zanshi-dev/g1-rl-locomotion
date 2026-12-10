@@ -57,3 +57,13 @@ class SymmetricAgentCfg(NoEstimatorAgentCfg):
 class FlatDebugAgentCfg(FullAgentCfg):
     max_iterations: int = 20
     save_interval: int = 10
+
+
+@dataclass
+class RoughBaselineV2RunnerCfg(FullAgentCfg):
+    max_iterations: int = 3500
+
+    def __post_init__(self):
+        self.algorithm["symmetry_cfg"] = {
+            "use_data_augmentation": True, "use_mirror_loss": True, "mirror_loss_coeff": 0.5,
+        }

@@ -1,17 +1,32 @@
-"""Feedforward RSL-RL 3.0.1 PPO with same-tick velocity supervision."""
+"""Feedforward RSL-RL 3.0.1 PPO with velocity supervision and optional symmetry."""
+
+import math
 
 import torch
+import torch.nn.functional as F
 from rsl_rl.algorithms import PPO
+
+from g1_locomotion.mdp.symmetry_g1 import mirror_actions, mirror_obs_td
 
 
 class EstimatorPPO(PPO):
-    def __init__(self, policy, lambda_v=1.0, **kwargs):
+    def __init__(self, policy, lambda_v=1.0, symmetry_cfg: dict | None = None, **kwargs):
+        # 由本类增强估计器的同批监督组，不走上游的 data_augmentation_func 接口。
         super().__init__(policy, **kwargs)
         self.lambda_v = float(lambda_v)
         if self.lambda_v < 0:
             raise ValueError("lambda_v must be nonnegative")
-        if policy.is_recurrent or self.rnd is not None or self.symmetry is not None:
-            raise ValueError("EstimatorPPO supports feedforward PPO without RND or mirror augmentation")
+        if policy.is_recurrent or self.rnd is not None:
+            raise ValueError("EstimatorPPO supports feedforward PPO without RND")
+        if symmetry_cfg is not None:
+            augment = symmetry_cfg.get("use_data_augmentation", False)
+            mirror_loss = symmetry_cfg.get("use_mirror_loss", False)
+            coeff = float(symmetry_cfg.get("mirror_loss_coeff", 1.0))
+            if not math.isfinite(coeff) or coeff < 0.0:
+                raise ValueError("mirror_loss_coeff must be finite and nonnegative")
+            if augment or mirror_loss:
+                self.symmetry = dict(use_data_augmentation=augment, use_mirror_loss=mirror_loss,
+                                     mirror_loss_coeff=coeff)
 
     @torch.no_grad()
     def _adapt_learning_rate(self, mean, std, old_mean, old_std):
@@ -35,7 +50,9 @@ class EstimatorPPO(PPO):
             group["lr"] = self.learning_rate
 
     def update(self):
-        totals = torch.zeros(7, device=self.device)
+        symmetry = self.symmetry
+        augment = symmetry is not None and symmetry["use_data_augmentation"]
+        totals = torch.zeros(8 if symmetry is not None else 7, device=self.device)
         count = 0
         batches = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for obs, actions, old_values, advantages, returns, old_log_prob, old_mean, old_std, _, _ in batches:
@@ -43,12 +60,23 @@ class EstimatorPPO(PPO):
             if self.normalize_advantage_per_mini_batch:
                 advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
 
+            batch_size = actions.shape[0]
+            if augment:
+                obs = torch.cat((obs, mirror_obs_td(obs)), dim=0)
+                actions = torch.cat((actions, mirror_actions(actions)), dim=0)
+                old_values = torch.cat((old_values, old_values), dim=0)
+                returns = torch.cat((returns, returns), dim=0)
+                advantages = torch.cat((advantages, advantages), dim=0)
+                old_log_prob = torch.cat((old_log_prob, old_log_prob), dim=0)
+
             policy_obs = self.policy.actor_obs_normalizer(self.policy.get_actor_obs(obs))
             velocity = self.policy.update_distribution(policy_obs)
             values = self.policy.evaluate(obs)
             mean, std = self.policy.action_mean, self.policy.action_std
             entropy = self.policy.entropy.mean()
-            self._adapt_learning_rate(mean, std, old_mean, old_std)
+            # 自适应 KL 只对比真实 rollout 的分布，镜像半批没有对应的旧分布。
+            self._adapt_learning_rate(mean[:batch_size] if augment else mean,
+                                      std[:batch_size] if augment else std, old_mean, old_std)
 
             ratio = (self.policy.get_actions_log_prob(actions) - old_log_prob.flatten()).exp()
             surrogate = torch.maximum(-advantages * ratio,
@@ -65,6 +93,11 @@ class EstimatorPPO(PPO):
             vel_mse = mse_xyz.mean()
             loss = surrogate + self.value_loss_coef * value_loss - self.entropy_coef * entropy
             loss = loss + self.lambda_v * vel_mse
+            if symmetry is not None:
+                mean_mir = mean[batch_size:] if augment else self.policy.act_inference(mirror_obs_td(obs))
+                symmetry_loss = F.mse_loss(mean_mir, mirror_actions(mean[:batch_size].detach()))
+                if symmetry["use_mirror_loss"]:
+                    loss = loss + symmetry["mirror_loss_coeff"] * symmetry_loss
 
             self.optimizer.zero_grad()
             loss.backward()
@@ -73,7 +106,9 @@ class EstimatorPPO(PPO):
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
             self.optimizer.step()
 
-            totals += torch.cat((torch.stack((value_loss, surrogate, entropy, vel_mse)), mse_xyz)).detach()
+            totals[:7] += torch.cat((torch.stack((value_loss, surrogate, entropy, vel_mse)), mse_xyz)).detach()
+            if symmetry is not None:
+                totals[7] += symmetry_loss.detach()
             count += 1
 
         self.storage.clear()
@@ -82,9 +117,13 @@ class EstimatorPPO(PPO):
         if self.is_multi_gpu:
             torch.distributed.all_reduce(totals)
             count *= self.gpu_world_size
-        value, surrogate, entropy, mse, x, y, z = (totals / count).tolist()
-        return {
+        averaged = (totals / count).tolist()
+        value, surrogate, entropy, mse, x, y, z = averaged[:7]
+        metrics = {
             "value_function": value, "surrogate": surrogate, "entropy": entropy,
             "estimator_vel_mse": mse, "vel_est_rmse_x": x**0.5,
             "vel_est_rmse_y": y**0.5, "vel_est_rmse_z": z**0.5,
         }
+        if symmetry is not None:
+            metrics["symmetry"] = averaged[7]
+        return metrics
