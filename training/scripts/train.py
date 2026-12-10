@@ -2,18 +2,45 @@
 """Launch Isaac Lab training and export the finished policy."""
 
 import argparse
+import hashlib
 import importlib
 import json
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from g1_locomotion.contracts import COMMAND_AXES
+from g1_locomotion.contracts import COMMAND_AXES, VERIFIED_G1_URDF_SHA256
 
 
 def _load_entry_point(value):
     module, name = value.split(":", 1)
     return getattr(importlib.import_module(module), name)()
+
+
+def _preflight_amp_motion(agent_cfg, motion_dir=None):
+    amp_cfg = agent_cfg.algorithm.get("amp_cfg")
+    if not amp_cfg:
+        return
+    source = motion_dir or amp_cfg.get("motion_dir")
+    if not source:
+        raise FileNotFoundError("AMP motion directory is unset. Set --motion_dir or G1_AMP_MOTION_DIR.")
+    path = Path(source).expanduser().resolve()
+    if not path.is_dir() or not any(clip.is_file() for clip in path.glob("*.npz")):
+        raise FileNotFoundError(f"AMP motion directory has no .npz files: {path}. Check --motion_dir or G1_AMP_MOTION_DIR.")
+    amp_cfg["motion_dir"] = str(path)
+
+
+def _preflight_urdf(path, *, verify_hash=False, allow_unverified=False):
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Robot URDF missing at {path}. Check G1_URDF_PATH or UNITREE_ROS_DIR.")
+    if verify_hash and not allow_unverified:
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        if actual != VERIFIED_G1_URDF_SHA256:
+            raise ValueError(
+                f"G1 v2 URDF SHA-256 mismatch at {path}: expected {VERIFIED_G1_URDF_SHA256}, got {actual}. "
+                "Set G1_URDF_PATH to the verified g1_29dof.urdf or explicitly pass --allow_unverified_urdf."
+            )
 
 
 def _write_run_metadata(run_dir, task, env_cfg, iterations):
@@ -49,7 +76,10 @@ def _write_run_metadata(run_dir, task, env_cfg, iterations):
 
 
 def main():
+    import gymnasium as gym
     from isaaclab.app import AppLauncher
+
+    import g1_locomotion.tasks  # noqa: F401
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", default="G1-Locomotion-Rough-Full-v0")
@@ -58,6 +88,11 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--log-dir", type=Path)
+    parser.add_argument("--motion_dir", "--motion-dir", help="Override the AMP expert motion directory.")
+    parser.add_argument(
+        "--allow_unverified_urdf", "--allow-unverified-urdf", action="store_true",
+        help="Skip the G1 v2 URDF SHA-256 comparison.",
+    )
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     for name in ("num_envs", "max_iterations"):
@@ -65,23 +100,26 @@ def main():
         if value is not None and value <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
 
+    spec = gym.spec(args.task)
+    agent_cfg = _load_entry_point(spec.kwargs["rsl_rl_cfg_entry_point"])
+    _preflight_amp_motion(agent_cfg, args.motion_dir)
+
     launcher = AppLauncher(args)
     app = launcher.app
     env = None
     try:
-        import gymnasium as gym
         from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 
-        import g1_locomotion.tasks  # noqa: F401
         from g1_locomotion.algos.estimator_runner import EstimatorRunner
+        from g1_locomotion.tasks.v2_cfgs import RoughBaselineV2EnvCfg
         from g1_locomotion.utils.export_deploy import export_deploy
 
-        spec = gym.spec(args.task)
         env_cfg = _load_entry_point(spec.kwargs["env_cfg_entry_point"])
-        agent_cfg = _load_entry_point(spec.kwargs["rsl_rl_cfg_entry_point"])
-        urdf = Path(env_cfg.scene.robot.spawn.asset_path)
-        if not urdf.is_file():
-            raise FileNotFoundError(f"{args.task} robot URDF missing at {urdf}")
+        _preflight_urdf(
+            env_cfg.scene.robot.spawn.asset_path,
+            verify_hash=isinstance(env_cfg, RoughBaselineV2EnvCfg),
+            allow_unverified=args.allow_unverified_urdf,
+        )
         if args.num_envs is not None:
             env_cfg.scene.num_envs = args.num_envs
         if args.seed is not None:

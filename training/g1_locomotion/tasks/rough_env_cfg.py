@@ -246,4 +246,5 @@ class RoughEnvCfg(ManagerBasedRLEnvCfg):
         self.scene.contact_forces.history_length = self.decimation
         rl_dt = self.sim.dt * self.decimation
         for sensor in (self.scene.height_scanner, self.scene.left_foot_scan, self.scene.right_foot_scan):
-            sensor.update_period = rl_dt
+            if sensor is not None:
+                sensor.update_period = rl_dt

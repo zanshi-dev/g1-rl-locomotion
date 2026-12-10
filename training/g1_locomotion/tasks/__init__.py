@@ -10,6 +10,9 @@ TASKS = {
     "NoClearance": ("ablation_cfgs:NoClearanceEnvCfg", "FullAgentCfg"),
     "FlatDebug": ("ablation_cfgs:FlatDebugEnvCfg", "FlatDebugAgentCfg"),
     "BaselineV2": ("v2_cfgs:RoughBaselineV2EnvCfg", "RoughBaselineV2RunnerCfg"),
+    "AmpFull": ("v2_cfgs:RoughAmpV2EnvCfg", "RoughAmpFullV2RunnerCfg"),
+    "AmpNoSym": ("v2_cfgs:RoughAmpV2EnvCfg", "RoughAmpNoSymV2RunnerCfg"),
+    "AmpDebug": ("v2_cfgs:RoughAmpDebugV2EnvCfg", "RoughAmpDebugV2RunnerCfg"),
 }
 
 for variant, (env_cfg, agent_cfg) in TASKS.items():

@@ -1,6 +1,8 @@
 """Serializable runner presets using the RSL-RL 3.0.1 config keys."""
 
+import os
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 from g1_locomotion.algos.estimator_actor_critic import ACTOR_DIMS
 
@@ -67,3 +69,47 @@ class RoughBaselineV2RunnerCfg(FullAgentCfg):
         self.algorithm["symmetry_cfg"] = {
             "use_data_augmentation": True, "use_mirror_loss": True, "mirror_loss_coeff": 0.5,
         }
+
+
+def default_amp_motion_dir():
+    override = os.environ.get("G1_AMP_MOTION_DIR")
+    if override:
+        return str(Path(override).expanduser())
+    return str(Path(__file__).resolve().parents[3] / "logs/motion/lafan1_gmr/50hz_v2")
+
+
+@dataclass
+class RoughAmpFullV2RunnerCfg(RoughBaselineV2RunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm["class_name"] = "EstimatorAmpPPO"
+        self.algorithm["amp_cfg"] = {
+            "motion_dir": default_amp_motion_dir(),
+            "style_weight": 1.5,
+            "gp_weight": 10.0,
+            "disc_lr": 1e-4,
+            "disc_hidden_dims": (512, 256),
+            "disc_updates": 2,
+            "disc_batch_size": 2048,
+            "replay_capacity": 200_000,
+            "step_dt": 0.02,
+            "use_amp_symmetry": True,
+            "disc_max_grad_norm": 5.0,
+        }
+
+
+@dataclass
+class RoughAmpNoSymV2RunnerCfg(RoughAmpFullV2RunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm["symmetry_cfg"] = None
+        self.algorithm["amp_cfg"]["use_amp_symmetry"] = False
+
+
+@dataclass
+class RoughAmpDebugV2RunnerCfg(RoughAmpFullV2RunnerCfg):
+    max_iterations: int = 20
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm["amp_cfg"].update(disc_batch_size=64, replay_capacity=4096)
