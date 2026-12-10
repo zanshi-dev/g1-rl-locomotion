@@ -80,19 +80,56 @@ void testConfig(const std::filesystem::path& root, const TempDirectory& temp) {
   require(c.joint_names[6] == "custom_6" && c.decimation == 10 && c.observationSize() == 480,
           "explicit joint names and timing");
   near(c.action_clip[1].apply(9), 0.5, 0, "regex action clip");
-  std::cout << "PASS: real YAML dimensions, mapping validation, explicit names, action clip\n";
+  require(!c.velocity_limit && !c.saturation_effort, "legacy YAML has no motor envelope");
+  for (std::size_t s = 0; s < g1::kJoints; ++s) {
+    yaml["velocity_limit"].push_back(10.0 + s);
+    yaml["saturation_effort"].push_back(20.0 + s);
+  }
+  writeYaml(path, yaml);
+  const auto motor = g1::DeployConfig::load(path.string());
+  near(motor.velocity_limit.value()[6], 16.0, 0, "motor velocity limit uses SDK order");
+  near(motor.saturation_effort.value()[6], 26.0, 0, "motor saturation effort uses SDK order");
+  const auto requireMotorConfigError = [&](const YAML::Node& invalid, const std::string& message) {
+    writeYaml(path, invalid);
+    try {
+      g1::DeployConfig::load(path.string());
+    } catch (const std::runtime_error& error) {
+      require(std::string(error.what()).find(message) != std::string::npos, "unexpected motor YAML error");
+      return;
+    }
+    require(false, "invalid motor YAML must be rejected");
+  };
+  for (const char* field : {"velocity_limit", "saturation_effort"}) {
+    auto invalid = YAML::Clone(yaml);
+    invalid.remove(field);
+    requireMotorConfigError(invalid, "must be configured together");
+    for (const char* value : {".nan", ".inf", "-.inf", "0", "-1"}) {
+      invalid = YAML::Clone(yaml);
+      invalid[field][0] = value;
+      requireMotorConfigError(invalid, field);
+    }
+  }
+  std::cout << "PASS: real YAML dimensions, mapping validation, explicit names, action clip and paired finite motor limits\n";
 }
 
-std::filesystem::path makeModel(const TempDirectory& temp, bool missing_actuator, bool with_pair = false) {
+std::filesystem::path makeModel(const TempDirectory& temp, bool missing_actuator, bool with_pair = false,
+                                bool with_feet = false) {
   const auto path = temp.path / (with_pair ? "paired.xml" : missing_actuator ? "missing.xml" : "permuted.xml");
   std::ofstream out(path);
   out << "<mujoco><option timestep='0.01'/><worldbody>";
   if (with_pair) out << "<geom name='test_ground' type='plane' size='0 0 0.1'/>";
+  if (with_feet) out << "<geom name='test_ground' type='plane' size='0 0 0.1' condim='1'/>";
   out << "<body name='dummy'><joint name='dummy_hinge'/><inertial pos='0 0 0' mass='1' diaginertia='1 1 1'/>";
   if (with_pair) out << "<geom name='dummy_geom' size='0.02'/>";
   out << "</body>"
       << "<body name='pelvis' pos='0 0 0.793'><joint name='nonstandard_free' type='free'/>"
       << "<inertial pos='0 0 0' mass='5' diaginertia='1 1 1'/>";
+  if (with_feet)
+    out << "<body name='left_ankle_roll_link' pos='0 0 -0.785'>"
+        << "<geom pos='0.03 0 0' size='0.02' condim='1'/>"
+        << "<geom pos='-0.03 0 0' size='0.02' condim='1'/></body>"
+        << "<body name='right_ankle_roll_link' pos='0 0 -0.70'>"
+        << "<geom size='0.02' condim='1'/></body>";
   // 关节顺序反转，前置非受控关节，freejoint 地址也不再为零。
   for (int s = 28; s >= 0; --s)
     out << "<body name='link_" << s << "'><joint name='" << g1::sdkJointNames()[s]
@@ -366,6 +403,119 @@ void testVelocityPushAndSaturation(const std::filesystem::path& root, const Temp
   std::cout << "PASS: one-shot horizontal velocity pushes and separate leg/peak torque metrics\n";
 }
 
+void testMotorEnvelope(const std::filesystem::path& root, const TempDirectory& temp) {
+  auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  const auto policy = (root / "policies/day1_smoke/exported/policy.onnx").string();
+  config.velocity_limit.emplace().fill(20.0);
+  config.saturation_effort.emplace().fill(40.0);
+  constexpr std::size_t sdk = 1;  // fixture 的 actuator 力矩上限为 12 Nm
+  (*config.velocity_limit)[sdk] = 10.0;
+  (*config.saturation_effort)[sdk] = 8.0;
+  config.action_scale.fill(0.0);
+  config.action_offset = config.default_joint_pos;
+  config.stiffness.fill(0.0);
+  config.stiffness[sdk] = 100.0;
+  config.damping.fill(0.0);
+  const auto p = std::find(config.joint_ids_map.begin(), config.joint_ids_map.end(), sdk)
+      - config.joint_ids_map.begin();
+  g1::MujocoSim sim(config, makeModel(temp, false).string(), policy, g1::StandupMode::Direct);
+  const auto& joint = sim.bindings()[sdk];
+  for (const auto& test : std::array<std::array<double, 3>, 8>{{
+           {5, 1, 4}, {5, -1, -12}, {-5, -1, -4}, {-5, 1, 12},
+           {15, 1, 0}, {-15, -1, 0}, {10, 0, 0}, {0, 1, 8}}}) {
+    sim.reset();
+    const auto [velocity, error, expected] = test;
+    sim.data()->qvel[joint.dof_adr] = velocity;
+    sim.data()->qpos[joint.qpos_adr] = config.default_joint_pos[p] - error;
+    sim.step(true);
+    near(sim.data()->ctrl[joint.act_id], expected, 1e-12, "four-quadrant motor torque");
+    require(sim.evaluation().all_saturated == static_cast<std::size_t>(error != 0),
+            "only a nonzero torque request at the envelope counts as saturated");
+  }
+  config.velocity_limit.reset();
+  config.saturation_effort.reset();
+  g1::MujocoSim legacy(config, makeModel(temp, false).string(), policy, g1::StandupMode::Direct);
+  legacy.data()->qvel[joint.dof_adr] = 15.0;
+  legacy.data()->qpos[joint.qpos_adr] -= 1.0;
+  legacy.step(true);
+  near(legacy.data()->ctrl[joint.act_id], 12, 0, "omitting both motor fields keeps fixed-effort clipping");
+  std::cout << "PASS: four motor quadrants, zero-drive overspeed, SDK indexing and legacy torque cap\n";
+}
+
+void testLocomotionMetrics(const std::filesystem::path& root, const TempDirectory& temp) {
+  auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
+  const auto policy = (root / "policies/day1_smoke/exported/policy.onnx").string();
+  config.stiffness.fill(0.0);
+  config.damping.fill(0.0);
+  config.damping[0] = 2.0;
+  g1::StressOptions stress;
+  stress.json_out = (temp.path / "locomotion_metrics.json").string();
+  stress.payload_mass = 3.0;
+  g1::MujocoSim sim(config, makeModel(temp, false, false, true).string(), policy, g1::StandupMode::Direct, 0, stress);
+  const auto sample = [&](double speed, double qdot) {
+    sim.data()->qvel[sim.freeDofAdr()] = speed;
+    sim.data()->qvel[sim.bindings()[0].dof_adr] = qdot;
+    mj_forward(sim.model(), sim.data());
+    sim.step(true);
+    require(sim.state() == g1::State::RL_WALK, "metric fixture must stay upright");
+    sim.printReport("duration_reached");
+    return YAML::LoadFile(stress.json_out);
+  };
+  auto result = sample(0.2, 2.0);
+  require(sim.evaluation().power_samples == 1 && sim.evaluation().torque_rate_samples == 0,
+          "first RL step samples power but has no torque-rate sample");
+  require(result["cot"].IsNull() && result["torque_rate_rms"].IsNull(),
+          "slow CoT and first-step torque rate are undefined");
+  near(result["mech_power_w"].as<double>(), 8, 1e-12, "first-step absolute mechanical power");
+  double two_pad_force = 0.0;
+  require(sim.data()->ncon == 2, "fixture must load two pads on the same foot");
+  for (int contact = 0; contact < sim.data()->ncon; ++contact) {
+    mjtNum wrench[6]{};
+    mj_contactForce(sim.model(), sim.data(), contact, wrench);
+    require(wrench[0] > 0.0, "each pad must contribute to GRF");
+    two_pad_force += wrench[0];
+  }
+  near(sim.evaluation().normal_force_sum[0], two_pad_force, 1e-12, "GRF sums all contacts of the stance foot");
+  result = sample(0.8, 4.0);
+  require(sim.evaluation().power_samples == 2 && sim.evaluation().torque_rate_samples == 1,
+          "second RL step samples power and torque rate");
+  near(result["mech_power_w"].as<double>(), 20, 1e-12, "mean absolute mechanical power");
+  const double weight = sim.model()->body_subtreemass[sim.pelvisBodyId()] * 9.81;
+  near(result["cot"].as<double>(), 20.0 / (weight * 0.5), 1e-9, "CoT uses loaded weight and mean speed");
+  near(result["torque_rate_rms"].as<double>(), (4.0 / g1::kPhysicsDt) / std::sqrt(g1::kJoints),
+       1e-6, "torque-rate RMS across joint and step samples");
+  near(result["all_torque_sat_ratio"].as<double>(), 0, 0, "all-joint saturation ratio");
+  near(result["gait_si_duty_pct"].as<double>(), 200, 1e-12, "one-sided duty SI");
+  near(result["gait_si_grf_pct"].as<double>(), 200, 1e-12, "one-sided normal GRF SI");
+  near(result["foot_slip_mps"].as<double>(), 0.5, 1e-9, "mean world XY foot speed during loaded support");
+  require(sim.evaluation().foot_slip_samples == 2 && sim.evaluation().normal_force_sum[0] >= 40 &&
+          sim.evaluation().normal_force_sum[1] == 0, "only loaded support foot contributes slip");
+  sim.emergencyStop("test_stop");
+  sim.step(true);
+  require(sim.evaluation().power_samples == 2 && sim.evaluation().torque_rate_samples == 1,
+          "E_STOP steps do not sample power or torque rate");
+  sim.reset();
+  // 轻触地面的双鞋垫仍计入旧净空支撑，但单足载荷不足 20 N。
+  const double gravity = sim.model()->opt.gravity[2];
+  sim.model()->opt.gravity[2] = -1.0;
+  sim.data()->qpos[sim.freeQposAdr() + 2] += 0.00498;
+  result = sample(0.0, 0.0);
+  const auto light_force = sim.evaluation().normal_force_sum[0];
+  require(sim.footStance()[0] && light_force >= 1.0 && light_force < 20.0,
+          "light-contact fixture must satisfy the legacy stance threshold but not the loaded threshold");
+  require(result["gait_si_duty_pct"].IsNull() && result["foot_slip_mps"].IsNull(),
+          "light contacts must not count for duty SI or foot slip");
+  near(result["gait_si_grf_pct"].as<double>(), 200.0, 0, "GRF SI still uses all contact forces");
+  sim.model()->opt.gravity[2] = gravity;
+  sim.reset();
+  sim.data()->qpos[sim.freeQposAdr() + 2] += 0.20;
+  result = sample(0.1, 1.0);
+  require(result["gait_si_duty_pct"].IsNull() && result["gait_si_grf_pct"].IsNull() &&
+          result["foot_slip_mps"].IsNull() && result["torque_rate_rms"].IsNull(),
+          "reset discards previous torque and contact statistics");
+  std::cout << "PASS: deterministic mechanical CoT, torque rate, gait symmetry and loaded foot slip\n";
+}
+
 void testPayloadFrictionAndJson(const std::filesystem::path& root, const TempDirectory& temp) {
   const auto config = g1::DeployConfig::load((root / "policies/day1_smoke/params/deploy.yaml").string());
   const auto model_path = (root / "assets/g1/scene_29dof_rough.xml").string();
@@ -482,6 +632,8 @@ int main(int argc, char** argv) {
     testHarness(root);
     testDelayAndPush(root, temp);
     testVelocityPushAndSaturation(root, temp);
+    testMotorEnvelope(root, temp);
+    testLocomotionMetrics(root, temp);
     testPayloadFrictionAndJson(root, temp);
     std::cout << "All simulation contracts PASSED\n";
     return 0;

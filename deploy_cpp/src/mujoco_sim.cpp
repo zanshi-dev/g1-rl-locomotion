@@ -19,6 +19,8 @@
 namespace g1 {
 namespace {
 constexpr double kStandSeconds = 1.0;
+constexpr double kStanceForce = 1.0;
+constexpr double kSlipSupportForce = 20.0;
 constexpr double kDirectHeight = 0.80;
 constexpr double kHarnessHeight = 0.79;
 constexpr double kTimeEpsilon = 1e-10;
@@ -378,10 +380,10 @@ void MujocoSim::reset() {
   else std::cout << "State -> STAND_UP (1.0 s smooth interpolation with harness, then hold)\n";
 }
 
-void MujocoSim::setCommand(const std::array<double, 3>& command) {
+void MujocoSim::setCommand(const std::array<double, 3>& command, bool clip) {
   for (std::size_t i = 0; i < command.size(); ++i) {
     if (!std::isfinite(command[i])) throw std::invalid_argument("command must be finite");
-    command_[i] = config_.command_ranges[i].apply(command[i]);
+    command_[i] = clip ? config_.command_ranges[i].apply(command[i]) : command[i];
   }
 }
 
@@ -521,29 +523,52 @@ std::vector<std::vector<float>> MujocoSim::rawObservationTerms() const {
 
 void MujocoSim::applyPd() {
   std::size_t saturated = 0;
+  const bool motor_envelope = config_.velocity_limit && config_.saturation_effort;
+  const bool walking = state_ == State::RL_WALK;
+  const bool stopped = state_ == State::E_STOP;
   for (std::size_t p = 0; p < kJoints; ++p) {
     const int s = config_.joint_ids_map[p];
     const auto& b = joints_[s];
     // Kp/Kd 按 SDK 序；q_des 按 Policy 序。这里只有这一层显式 PD。
-    const bool stopped = state_ == State::E_STOP;
+    const double qdot = data_->qvel[b.dof_adr];
     const double raw_tau = (stopped ? 0.0 :
         (stress_.kp_scale * config_.stiffness[s]) * (desired_position_[p] - data_->qpos[b.qpos_adr])) -
-        ((stopped ? 1.0 : stress_.kd_scale) * config_.damping[s]) * data_->qvel[b.dof_adr];
-    data_->ctrl[b.act_id] = std::clamp(raw_tau, -b.torque_limit, b.torque_limit);
-    const bool at_limit = std::abs(raw_tau) >= b.torque_limit;
+        ((stopped ? 1.0 : stress_.kd_scale) * config_.damping[s]) * qdot;
+    double low = -b.torque_limit, high = b.torque_limit;
+    if (motor_envelope) {
+      // 四象限包络限制同向驱动力矩；反向制动力矩仍受 XML 力矩上限约束。
+      const double speed = qdot / (*config_.velocity_limit)[s];
+      const double sat = (*config_.saturation_effort)[s];
+      high = std::clamp(sat * (1.0 - speed), 0.0, b.torque_limit);
+      low = std::clamp(sat * (-1.0 - speed), -b.torque_limit, 0.0);
+    }
+    const double torque = std::clamp(raw_tau, low, high);
+    data_->ctrl[b.act_id] = torque;
+    const bool at_limit = (raw_tau > 0.0 && raw_tau >= high) || (raw_tau < 0.0 && raw_tau <= low);
     if (at_limit) ++saturated;
-    if (state_ == State::RL_WALK) {
+    if (walking) {
+      // 用实际写入的力矩和同一物理步的关节速度计算功率，正负机械功均计入。
+      evaluation_.mech_power_sum += std::abs(torque * qdot);
+      if (rl_tick_ > 0) {
+        const double rate = (torque - previous_torque_[s]) / kPhysicsDt;
+        evaluation_.squared_torque_rate_sum += rate * rate;
+      }
+      previous_torque_[s] = torque;
       evaluation_.peak_torque_util = std::max(evaluation_.peak_torque_util,
-                                             std::abs(data_->ctrl[b.act_id]) / b.torque_limit);
+                                             std::abs(torque) / b.torque_limit);
       if (leg_joints_[s]) {
         ++evaluation_.leg_torque_samples;
         if (at_limit) ++evaluation_.leg_saturated;
       }
     }
   }
-  if (state_ == State::RL_WALK)
+  if (walking) {
+    ++evaluation_.power_samples;
+    if (rl_tick_ > 0) ++evaluation_.torque_rate_samples;
+    evaluation_.all_saturated += saturated;
     evaluation_.peak_saturation_ratio = std::max(evaluation_.peak_saturation_ratio,
         static_cast<double>(saturated) / kJoints);
+  }
 }
 
 void MujocoSim::applyHarness() {
@@ -632,12 +657,13 @@ void MujocoSim::sampleEvaluation() {
     evaluation_.squared_error[i] += error * error;
   }
   ++evaluation_.samples;
+  evaluation_.speed_sum += std::hypot(v.x(), v.y());
   evaluation_.walking_time = data_->time - walk_start_time_;
   if (foot_body_ids_[0] >= 0) sampleFeet();
 }
 
-std::array<bool, 2> MujocoSim::footStance() const {
-  std::array<bool, 2> stance{};
+std::array<MujocoSim::FootContact, 2> MujocoSim::footContacts() const {
+  std::array<FootContact, 2> feet{};
   for (int i = 0; i < data_->ncon; ++i) {
     const auto& contact = data_->contact[i];
     if (contact.efc_address < 0 || contact.geom[0] < 0 || contact.geom[1] < 0) continue;
@@ -646,13 +672,20 @@ std::array<bool, 2> MujocoSim::footStance() const {
     if (other < 0) continue;
     for (std::size_t f = 0; f < sole_geoms_.size(); ++f) {
       const auto& pads = sole_geoms_[f];
-      if (stance[f] || std::find(pads.begin(), pads.end(), other) == pads.end()) continue;
+      if (std::find(pads.begin(), pads.end(), other) == pads.end()) continue;
       mjtNum wrench[6]{};
       mj_contactForce(model_.get(), data_.get(), i, wrench);
-      stance[f] = wrench[0] >= 1.0;  // 接触坐标系第一分量是法向力，单位 N
+      // 接触坐标系第一分量是法向力。保留旧净空的单接触支撑判据，同时累加多鞋底接触。
+      feet[f].stance |= wrench[0] >= kStanceForce;
+      feet[f].normal_force += std::max(0.0, wrench[0]);
     }
   }
-  return stance;
+  return feet;
+}
+
+std::array<bool, 2> MujocoSim::footStance() const {
+  const auto feet = footContacts();
+  return {feet[0].stance, feet[1].stance};
 }
 
 std::optional<double> MujocoSim::soleClearance(std::size_t foot) const {
@@ -684,11 +717,21 @@ std::optional<double> MujocoSim::soleClearance(std::size_t foot) const {
 }
 
 void MujocoSim::sampleFeet() {
-  const auto stance = footStance();
+  const auto feet = footContacts();
   for (std::size_t f = 0; f < foot_body_ids_.size(); ++f) {
+    const double force = feet[f].normal_force;
+    evaluation_.normal_force_sum[f] += force;
+    if (force >= kSlipSupportForce) {
+      ++evaluation_.stance_samples[f];
+      mjtNum velocity[6]{};
+      // 使用足端连杆原点的世界系 XY 线速度，角速度占前 3 个分量。
+      mj_objectVelocity(model_.get(), data_.get(), mjOBJ_XBODY, foot_body_ids_[f], velocity, 0);
+      evaluation_.foot_slip_sum += std::hypot(velocity[3], velocity[4]);
+      ++evaluation_.foot_slip_samples;
+    }
     const double z = data_->xpos[3 * foot_body_ids_[f] + 2];
     evaluation_.max_foot_z = std::max(evaluation_.max_foot_z.value_or(z), z);
-    if (stance[f]) {
+    if (feet[f].stance) {
       seen_stance_[f] = true;
       if (swing_peaks_[f]) {
         evaluation_.peak_swing_clearance_sum += *swing_peaks_[f];
@@ -824,6 +867,22 @@ void MujocoSim::printReport(const std::string& reason) const {
   metric("push_impulse_ns", evaluation_.push_impulse_ns);
   metric("leg_torque_sat_ratio", average(evaluation_.leg_saturated, evaluation_.leg_torque_samples));
   metric("peak_torque_util", evaluation_.peak_torque_util);
+  const double mean_speed = average(evaluation_.speed_sum, evaluation_.samples);
+  const double power = average(evaluation_.mech_power_sum, evaluation_.power_samples);
+  const double weight = model_->body_subtreemass[pelvis_body_id_] * mju_norm3(model_->opt.gravity);
+  // CoT = 平均绝对机械功率 / (含负载重量 × 平均机身平面速率)。
+  metric("cot", mean_speed >= 0.3 && weight > 0.0 ? power / (weight * mean_speed) : absent);
+  metric("mech_power_w", power);
+  metric("torque_rate_rms", std::sqrt(average(evaluation_.squared_torque_rate_sum,
+                                            evaluation_.torque_rate_samples * kJoints)));
+  metric("all_torque_sat_ratio", average(evaluation_.all_saturated, evaluation_.power_samples * kJoints));
+  const auto symmetryIndex = [absent](double left, double right) {
+    // 左右差值除以左右均值。定步长使支撑样本数和法向力样本和分别等价于时间与冲量。
+    return left + right > 0.0 ? 200.0 * std::abs(left - right) / (left + right) : absent;
+  };
+  metric("gait_si_duty_pct", symmetryIndex(evaluation_.stance_samples[0], evaluation_.stance_samples[1]));
+  metric("gait_si_grf_pct", symmetryIndex(evaluation_.normal_force_sum[0], evaluation_.normal_force_sum[1]));
+  metric("foot_slip_mps", average(evaluation_.foot_slip_sum, evaluation_.foot_slip_samples));
   out << "\n}\n";
   out.close();
   if (!out) throw std::runtime_error("cannot write evaluation JSON to " + stress_.json_out);

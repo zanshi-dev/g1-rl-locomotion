@@ -100,6 +100,18 @@ DeployConfig DeployConfig::load(const std::string& path) {
   }
   c.stiffness = joints(root["stiffness"], "stiffness");
   c.damping = joints(root["damping"], "damping");
+  const auto motorLimits = [&](const char* name) -> std::optional<JointArray> {
+    const auto node = root[name];
+    if (!node || node.IsNull()) return std::nullopt;
+    auto limits = joints(node, name);  // finiteNumber() 拒绝 NaN 和 Inf。
+    if (std::any_of(limits.begin(), limits.end(), [](double value) { return value <= 0.0; }))
+      throw std::runtime_error(std::string(name) + " entries must be positive (SDK order)");
+    return limits;
+  };
+  c.velocity_limit = motorLimits("velocity_limit");
+  c.saturation_effort = motorLimits("saturation_effort");
+  if (c.velocity_limit.has_value() != c.saturation_effort.has_value())
+    throw std::runtime_error("velocity_limit and saturation_effort must be configured together");
   for (std::size_t s = 0; s < kJoints; ++s)
     if (c.stiffness[s] < 0 || c.damping[s] < 0) throw std::runtime_error("Kp/Kd must be nonnegative");
   c.default_joint_pos = joints(root["default_joint_pos"], "default_joint_pos");

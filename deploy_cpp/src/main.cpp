@@ -12,6 +12,7 @@ void usage() {
   std::cout << "Usage: g1_sim2sim --model MODEL.xml --policy POLICY.onnx --config deploy.yaml\n"
             << "                   [--headless | --gui | --record OUT.mp4] [--duration SECONDS]\n"
             << "                   [--cmd VX VY WZ] [--cmd-script '0:0.5,0,0;3:estop']\n"
+            << "                   [--ignore-command-limits (headless only)]\n"
             << "                   [--standup-mode harness|direct] [--debug-ticks N]\n"
             << "                   [--payload-mass KG] [--friction MU] [--kp-scale F] [--kd-scale F]\n"
             << "                   [--payload-body NAME] [--com-offset X Y Z]\n"
@@ -44,7 +45,7 @@ std::size_t ticks(const std::string& count, const std::string& flag) {
 int main(int argc, char** argv) {
   try {
     std::string model, policy, config, recording, command_script;
-    bool gui = false, mode_set = false, duration_set = false;
+    bool gui = false, mode_set = false, duration_set = false, ignore_command_limits = false;
     double duration = 8.0;
     std::optional<g1::StandupMode> standup_mode;
     std::size_t debug_ticks = 0;
@@ -66,6 +67,8 @@ int main(int argc, char** argv) {
         if (duration <= 0.0) throw std::invalid_argument("duration must be positive");
       } else if (arg == "--cmd") {
         for (double& value : command) value = number(next());
+      } else if (arg == "--ignore-command-limits") {
+        ignore_command_limits = true;
       } else if (arg == "--cmd-script") {
         command_script = next();
         if (command_script.empty()) throw std::invalid_argument("--cmd-script must be nonempty");
@@ -119,9 +122,11 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("periodic pushes require --headless or --record");
     if (recording.empty() && !command_script.empty())
       throw std::invalid_argument("--cmd-script requires --record");
+    if (ignore_command_limits && (gui || !recording.empty()))
+      throw std::invalid_argument("--ignore-command-limits requires headless mode");
     const auto mode = standup_mode.value_or(gui ? g1::StandupMode::Harness : g1::StandupMode::Direct);
     g1::MujocoSim sim(g1::DeployConfig::load(config), model, policy, mode, debug_ticks, stress);
-    sim.setCommand(command);
+    sim.setCommand(command, !ignore_command_limits);
     if (sim.command() != command) std::cout << "Command clipped to configured base_velocity ranges\n";
     if (!recording.empty()) return sim.runRecording(duration, recording, command_script);
     return gui ? sim.runGui(duration_set ? duration : 0.0) : sim.runHeadless(duration);

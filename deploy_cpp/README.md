@@ -165,11 +165,28 @@ step_dt 必须是 0.002 的整数倍。E_STOP 将 Kp 项清零，仅保留 `-Kd*
 `peak_torque_util` 是已限幅力矩相对上限的峰值，`push_impulse_ns` 是时间积分后的力脉冲冲量总量。
 对应样本不存在时写 `null`。
 
+YAML 同时提供 `velocity_limit`（rad/s）和 `saturation_effort`（N·m）时，PD 使用四象限线性力矩包络。
+两项均为 SDK 序的 29 维有限正值数组，有效力矩上限仍取自 MuJoCo 模型。两项均省略时使用固定力矩上限。
+
+评测 JSON 的 `mech_power_w` 是各步关节绝对机械功率之和的时间均值。
+`cot` 除以机器人重量（含负载）和实测机身平面平均速率，速率低于 0.3 m/s 时为 `null`。
+`torque_rate_rms` 对关节与 RL 物理步取 RMS，跳过首步。`all_torque_sat_ratio` 对 29 个关节及全部 RL 物理步统计触顶比例。
+Duty 与 GRF 的 SI 计算为左右差值绝对值除以左右均值并转为百分比。Duty 以单足总法向力 ≥ 20 N 计承重支撑，
+GRF 使用法向力时间积分。`foot_slip_mps` 对总法向力 ≥ 20 N 的足端支撑样本取世界系 XY 速率均值。
+
 从仓库根目录运行评测矩阵，可传入多个策略。默认评测运行 M1/M2/M3 的全部协议时长，
 `--quick` 保留所有 13 个条件并缩短试验时长，提前定时推扰。
 
 ```bash
 python3 scripts/eval_matrix.py --quick --output-dir logs/eval_matrix \
+  rough_full_seed42=policies/rough_full_seed42/exported/policy.onnx:policies/rough_full_seed42/params/deploy.yaml
+```
+
+`--suite v2` 增加 M4 宽速域和 M5 阶梯冲量工况。新增工况按设定指令运行，包含超出 YAML 训练范围的指令。
+M5 每个力级独立运行，完成试验且实际施加脉冲计为存活。`--quick` 下 M5 运行 4 s，首个脉冲仍在 3 s。
+
+```bash
+python3 scripts/eval_matrix.py --suite v2 --quick \
   rough_full_seed42=policies/rough_full_seed42/exported/policy.onnx:policies/rough_full_seed42/params/deploy.yaml
 ```
 

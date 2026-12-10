@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,7 @@ struct DeployConfig {
   std::array<int, kJoints> joint_ids_map{};  // policy p -> SDK s
   std::array<std::string, kJoints> joint_names{};  // SDK 顺序，与 Kp/Kd 对齐
   JointArray stiffness{}, damping{}, default_joint_pos{}, action_scale{}, action_offset{};
+  std::optional<JointArray> velocity_limit, saturation_effort;  // SDK 序，两项齐全才启用包络
   std::array<ClipRange, kJoints> action_clip{};
   std::array<ClipRange, 3> command_ranges{};
   std::vector<ObservationTerm> observations;  // 保留 YAML 中的 term 顺序

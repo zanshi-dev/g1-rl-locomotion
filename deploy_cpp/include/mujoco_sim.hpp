@@ -37,6 +37,13 @@ struct Evaluation {
   std::size_t completed_swings = 0;
   std::size_t leg_saturated = 0, leg_torque_samples = 0;
   double peak_torque_util = 0.0, push_impulse_ns = 0.0;
+  std::size_t all_saturated = 0;
+  std::size_t power_samples = 0, torque_rate_samples = 0;  // 物理步数，与跟踪采样独立
+  double speed_sum = 0.0, mech_power_sum = 0.0, squared_torque_rate_sum = 0.0;
+  std::array<std::size_t, 2> stance_samples{};
+  std::array<double, 2> normal_force_sum{};
+  double foot_slip_sum = 0.0;
+  std::size_t foot_slip_samples = 0;
 };
 
 struct StressOptions {
@@ -58,7 +65,7 @@ class MujocoSim {
   void requestWalk();
   void emergencyStop(const std::string& reason);
   void pushPelvis();
-  void setCommand(const std::array<double, 3>& command);
+  void setCommand(const std::array<double, 3>& command, bool clip = true);
   void step(bool headless);
   int runHeadless(double duration);
   int runGui(double duration);
@@ -83,6 +90,11 @@ class MujocoSim {
   std::array<bool, 2> footStance() const;
 
  private:
+  struct FootContact {
+    bool stance = false;
+    double normal_force = 0.0;
+  };
+  std::array<FootContact, 2> footContacts() const;
   void resolveMappings();
   void configureStress();
   void enterWalk();
@@ -117,6 +129,7 @@ class MujocoSim {
   std::array<bool, kJoints> leg_joints_{};
   State state_ = State::STAND_UP;
   JointArray initial_position_{}, desired_position_{}, policy_target_{};  // Policy 序
+  JointArray previous_torque_{};  // SDK 序，rl_tick_ == 0 时跳过差分
   Action last_action_{};  // 上一次原始 ONNX 输出，不能改为处理后的 q_des
   std::size_t delay_steps_ = 0;
   std::deque<JointArray> pending_targets_;
