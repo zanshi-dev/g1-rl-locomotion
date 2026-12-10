@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import gymnasium as gym
 import pytest
+from test_estimator_unit import rough_env_for_test
+from test_v2_step_a2_unit import post_init_assignments
 
 from g1_locomotion.contracts import VERIFIED_G1_URDF_SHA256
 from g1_locomotion.tasks.agent_cfg import (
@@ -95,13 +97,10 @@ def test_amp_scene_has_no_foot_rays_and_keeps_height_scanner():
     assert debug_env.bases[0].id == "RoughAmpV2EnvCfg"
     assert "self.scene.num_envs = 64" in ast.unparse(debug_env)
 
-    rough = _classes(TASKS / "rough_env_cfg.py")["RoughEnvCfg"]
-    init = next(node for node in rough.body if isinstance(node, ast.FunctionDef) and node.name == "__post_init__")
-    ns = {}
-    exec(compile(ast.Module(body=[init], type_ignores=[]), str(TASKS / "rough_env_cfg.py"), "exec"), ns)
-    scene = SimpleNamespace(terrain=SimpleNamespace(physics_material=None), contact_forces=SimpleNamespace(),
-                            height_scanner=SimpleNamespace(), left_foot_scan=None, right_foot_scan=None)
-    ns["__post_init__"](SimpleNamespace(scene=scene, sim=SimpleNamespace(physx=SimpleNamespace())))
+    scene = rough_env_for_test(SimpleNamespace(
+        terrain=SimpleNamespace(physics_material=None), contact_forces=SimpleNamespace(),
+        height_scanner=SimpleNamespace(), left_foot_scan=None, right_foot_scan=None,
+    )).scene
     assert scene.height_scanner.update_period == 0.02
     assert scene.contact_forces.update_period == 0.005
 
@@ -111,22 +110,26 @@ def test_amp_rewards_remove_manual_gait_and_keep_tracking_and_safety():
     assert classes["RewardsAmpV2Cfg"].bases[0].id == "RewardsV2Cfg"
     assert classes["RewardsV2Cfg"].bases[0].id == "RewardsCfg"
     amp = _fields(classes["RewardsAmpV2Cfg"])
-    baseline = _fields(classes["RewardsV2Cfg"])
+    baseline = post_init_assignments(classes["RewardsV2Cfg"])
+    amp_overrides = post_init_assignments(classes["RewardsAmpV2Cfg"])
     rough = _fields(_classes(TASKS / "rough_env_cfg.py")["RewardsCfg"])
     assert all(ast.literal_eval(amp[key]) is None for key in ("gait", "feet_clearance", "joint_deviation_arms"))
     inherited = ("track_lin_vel_xy", "track_ang_vel_z", "alive", "energy", "action_rate", "joint_limits",
                  "feet_slide", "undesired_contacts")
     assert all(key in rough and key not in amp for key in inherited)
-    assert set(inherited) & set(baseline) == {"track_ang_vel_z"}
+    assert all(not target.startswith(tuple(f"self.{key}." for key in inherited)) for target in amp_overrides)
+    assert {key for key in inherited if any(target.startswith(f"self.{key}.") for target in baseline)} == {
+        "track_ang_vel_z",
+    }
     assert ast.literal_eval(_kwargs(rough["track_lin_vel_xy"])["weight"]) == 1.5
-    yaw = _kwargs(baseline["track_ang_vel_z"])
-    assert ast.literal_eval(yaw["weight"]) == 1.25
-    assert next(ast.literal_eval(v) for k, v in zip(yaw["params"].keys, yaw["params"].values, strict=True)
-                if isinstance(k, ast.Constant) and k.value == "std") == 0.70
-    for key, weight in {"base_height": -1.0, "base_linear_velocity": -1.0, "upright": -2.5,
-                        "joint_deviation_hip_roll_yaw": -0.1, "joint_deviation_waists": -0.1,
-                        "joint_acc": -2.5e-7}.items():
-        assert ast.literal_eval(_kwargs(amp[key])["weight"]) == weight
+    assert ast.literal_eval(baseline["self.track_ang_vel_z.weight"]) == 1.25
+    assert ast.literal_eval(baseline["self.track_ang_vel_z.params['std']"]) == 0.70
+    assert {key: ast.literal_eval(value) for key, value in amp_overrides.items()} == {
+        "self.base_height.weight": -1.0, "self.upright.weight": -2.5,
+        "self.joint_deviation_hip_roll_yaw.weight": -0.1, "self.joint_deviation_waists.weight": -0.1,
+    }
+    assert ast.literal_eval(_kwargs(amp["base_linear_velocity"])["weight"]) == -1.0
+    assert ast.literal_eval(_kwargs(amp["joint_acc"])["weight"]) == -2.5e-7
     assert ast.unparse(_kwargs(amp["base_linear_velocity"])["func"]) == "core.lin_vel_z_l2"
     assert ast.unparse(_kwargs(amp["joint_acc"])["func"]) == "core.joint_acc_l2"
 

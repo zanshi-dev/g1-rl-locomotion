@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from g1_locomotion.contracts import COMMAND_AXES, VERIFIED_G1_URDF_SHA256
+from g1_locomotion.utils.isaac_process import isaac_session, parse_args, run_supervised
 
 
 def _load_entry_point(value):
@@ -94,7 +95,9 @@ def main():
         help="Skip the G1 v2 URDF SHA-256 comparison.",
     )
     AppLauncher.add_app_launcher_args(parser)
-    args = parser.parse_args()
+    args = parse_args(parser)
+    if args is None:
+        return
     for name in ("num_envs", "max_iterations"):
         value = getattr(args, name)
         if value is not None and value <= 0:
@@ -104,10 +107,7 @@ def main():
     agent_cfg = _load_entry_point(spec.kwargs["rsl_rl_cfg_entry_point"])
     _preflight_amp_motion(agent_cfg, args.motion_dir)
 
-    launcher = AppLauncher(args)
-    app = launcher.app
-    env = None
-    try:
+    with isaac_session(args) as on_close:
         from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 
         from g1_locomotion.algos.estimator_runner import EstimatorRunner
@@ -131,7 +131,9 @@ def main():
         run_dir = (args.log_dir or Path("logs") / args.task / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")).resolve()
         iterations = args.max_iterations if args.max_iterations is not None else agent_cfg.max_iterations
         _write_run_metadata(run_dir, args.task, env_cfg, iterations)
-        env = RslRlVecEnvWrapper(gym.make(args.task, cfg=env_cfg))
+        raw_env = gym.make(args.task, cfg=env_cfg)
+        on_close(raw_env.close)
+        env = RslRlVecEnvWrapper(raw_env)
         runner = EstimatorRunner(env, agent_cfg.to_dict(), log_dir=str(run_dir), device=device)
         if args.resume is not None:
             runner.load(str(args.resume), map_location=device)
@@ -139,13 +141,7 @@ def main():
         if not runner.disable_logs:
             onnx_path, yaml_path, difference = export_deploy(env.unwrapped, runner.alg.policy, run_dir)
             print(f"Exported {onnx_path} and {yaml_path}; max_abs_diff={difference:.9g}")
-    finally:
-        try:
-            if env is not None:
-                env.close()
-        finally:
-            app.close()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(run_supervised(main))

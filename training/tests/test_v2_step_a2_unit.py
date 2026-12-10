@@ -103,12 +103,16 @@ def assignment(node, name):
     raise AssertionError(f"{node.name}.{name} missing")
 
 
+def post_init_assignments(node):
+    method = next(entry for entry in node.body if isinstance(entry, ast.FunctionDef) and entry.name == "__post_init__")
+    return {ast.unparse(entry.targets[0]): entry.value for entry in method.body if isinstance(entry, ast.Assign)}
+
+
 def test_baseline_v2_registered_and_wired():
     rough = PACKAGE / "tasks/rough_env_cfg.py"
     v2 = PACKAGE / "tasks/v2_cfgs.py"
     scene = class_node(rough, "LocomotionV2SceneCfg")
-    scanner = assignment(scene, "height_scanner")
-    pattern = next(k.value for k in scanner.keywords if k.arg == "pattern_cfg")
+    pattern = post_init_assignments(scene)["self.height_scanner.pattern_cfg"]
     assert ast.unparse(pattern.func) == "patterns.GridPatternCfg"
     assert {k.arg: ast.literal_eval(k.value) for k in pattern.keywords} == {
         "size": (1.0, 0.8), "resolution": 0.1, "ordering": "xy",
@@ -134,10 +138,10 @@ def test_baseline_v2_registered_and_wired():
     }
     rewards = class_node(v2, "RewardsV2Cfg")
     terms = ("track_ang_vel_z", "joint_deviation_hip_roll_yaw", "joint_deviation_waists")
-    assert [ast.literal_eval(next(k.value for k in assignment(rewards, name).keywords if k.arg == "weight"))
-            for name in terms] == [1.25, -0.25, -0.25]
+    weights = post_init_assignments(rewards)
+    assert [ast.literal_eval(weights[f"self.{name}.weight"]) for name in terms] == [1.25, -0.25, -0.25]
     assert ast.unparse(rewards.bases[0]) == "RewardsCfg"
-    assert '"std": 0.7' in ast.unparse(assignment(rewards, "track_ang_vel_z")).replace("'", '"')
+    assert ast.literal_eval(weights["self.track_ang_vel_z.params['std']"]) == 0.70
     events = assignment(class_node(v2, "EventsV2Cfg"), "randomize_armature")
     assert {k.arg: ast.unparse(k.value) for k in events.keywords} == {
         "func": "events.randomize_armature", "mode": "'startup'",

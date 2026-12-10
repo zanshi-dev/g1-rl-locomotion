@@ -33,9 +33,10 @@ test "$(find "$G1_AMP_MOTION_DIR" -maxdepth 1 -type f -name '*.npz' | wc -l)" -e
 
 ## 2. Gate 0 与 Gate 1
 
-**Gate 0** 以 60 秒为快验目标。AmpDebug 使用 64 个环境、20 轮迭代、64 样本判别器批次和 4096 条转移的 replay 容量。验证能完成 rollout、PPO/AMP 更新并导出 ONNX 与 YAML，检查日志中的 AMP 指标均为有限值。
+**Gate 0** 先启动 Isaac Sim，检查四个 v2 任务的 Gym 注册、配置实例、关键参数和资产。预检成功后自动启动 AmpDebug，以 60 秒为训练快验目标。AmpDebug 使用 64 个环境、20 轮迭代、64 样本判别器批次和 4096 条转移的 replay 容量。验证 rollout、PPO/AMP 更新及 ONNX/YAML 导出完成，检查日志中的 AMP 指标均为有限值。
 
 ```bash
+python training/scripts/preflight_isaaclab.py --headless --motion_dir "$G1_AMP_MOTION_DIR" && \
 time python training/scripts/train.py --task G1-Locomotion-Rough-AmpDebug-v0 \
   --headless --num-envs 64 --max-iterations 20 --seed 42 \
   --motion_dir "$G1_AMP_MOTION_DIR" --log-dir logs/v2_amp_debug_gate0

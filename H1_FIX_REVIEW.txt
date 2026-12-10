@@ -1,0 +1,47 @@
+H1 · Isaac Lab 2.3.0 / Isaac Sim 5.1.0 集成修复
+基线 0a79de4，分支 fix/isaaclab-h1
+
+根因与同类问题
+
+- Isaac Lab 2.3.0 的 configclass 把配置字段转换为带 default_factory 的 dataclass 字段。实例初始化后复制嵌套字段。LocomotionSceneCfg.height_scanner 在类上读取时尚无实例字段，因此任务模块导入即失败。
+- 全量扫描 training/g1_locomotion 下的配置定义和读取点，共发现 10 处不兼容读取。rough_env_cfg.py 有 1 处（height_scanner），v2_cfgs.py 有 9 处（base_velocity 1 处，RewardsCfg 4 处，其中 track_ang_vel_z 读取两次，RewardsV2Cfg 4 处）。复核 Observations、Events、Curriculum 和 Actuator 的派生配置，未发现同类读取。Ranges、OffsetCfg 等嵌套类型和 G1_EXPLICIT_CFG 等已构造实例不属于该问题。
+- Isaac Sim 5.1.0 默认 fast_shutdown=True，关闭路径可直接退出进程。旧训练入口在 finally 调用 app.close()，异常有可能来不及交给 Python 顶层，关闭时抛出的异常也可能取代训练异常。原始云端退出分支待实际 Gate 0 重试确认。
+
+文件与关键差异
+
+- training/g1_locomotion/tasks/rough_env_cfg.py 和 v2_cfgs.py 将 Scene、Commands、Rewards 的覆盖移到 __post_init__ 中，先调用 super().__post_init__()，再更新当前实例。RoughEnvCfg 同样先调用父初始化，再配置 sim 和场景传感器。
+- training/scripts/train.py 和 training/g1_locomotion/utils/isaac_process.py 使用 2.3.0 支持的 AppLauncher(args, fast_shutdown=False)，SimulationApp.close() 沿用 5.1.0 签名。原始 traceback 在清理前输出，环境先于 app 关闭，清理异常单独输出。父进程检查子进程退出码及本次独占完成标记。标记只在入口返回后写入，训练入口需完成训练、适用的导出及清理才返回。
+- training/scripts/preflight_isaaclab.py 在已启动的 Isaac Sim 中，从 Gym entry point 加载并实例化 BaselineV2、AmpDebug、AmpFull、AmpNoSym。脚本调用 env.validate()，校验真实场景、命令、奖励、观测、Runner、URDF 哈希及 AMP 数据目录。
+- docs/v2_cloud_runbook.md 使用 && 将四任务配置预检接到 Gate 0 命令前。
+- training/tests/test_estimator_unit.py、test_v2_step_a2_unit.py、test_v2_step_a4_unit.py 适配实例初始化和 AST 定位，保留原契约断言。test_isaac_h1_unit.py 新增 8 项，覆盖继承、实例隔离、同类访问、正常/帮助退出、清理异常和 Kit 提前退出 0。
+
+参数证据（对照 0a79de4）
+
+- Scene 仍为 xy 格点，尺寸 (1.0, 0.8)、间距 0.1 m，物理步长 0.005 s、decimation 4。v2 速度上限仍为 ((-0.8, 1.5), (-0.5, 0.5), (-1.2, 1.2))。
+- Yaw 奖励仍为 weight 1.25、std 0.70，BaselineV2 的 hip/waist 权重仍各为 -0.25。AMP 仍为 base_height -1.0、upright -2.5、hip/waist 各 -0.1，gait、feet_clearance、joint_deviation_arms 仍禁用。对应常量只从类级 replace 移入实例初始化。
+- 对基线检查无差异的路径包括 algos/、mdp/、训练 assets/、contracts.py、agent_cfg.py、Gym 注册、pyproject.toml，以及整个 deploy_cpp/、assets/、policies/ 和 scripts/。因此训练超参数、DR、curriculum、执行器、专家数据处理、资产、部署契约和消融定义均沿用基线。
+
+本地验证
+
+- 以 PYTHONPATH=training conda run -n g1_train_cpu pytest training/tests/ 运行全量测试。71 项通过，含原有 63 项与新增 8 项，4 条 PyTorch ONNX 弃用警告。
+- 使用 Isaac Lab v2.3.0 原版 configclass.py 和 CPU 替身，复现旧类字段缺失，验证修复后的 Scene、Commands、Rewards 能构建且实例隔离。
+- C++ 重编通过。CTest sim_contracts 1/1 通过。rough_full_seed42 的 Python/C++ ONNX parity max_abs_diff=9.53674316e-07。
+- 5 组 × 13 工况完整 headless 回归全部达到预定时长。除推理计时与日志文件名，逐字段与 docs/eval/results.json 一致，跟踪 RMSE、净空、力矩与冲量指标差值均为 0。本轮结果位于 /tmp/g1-h1-cpp-regression.aZELosk3/results.json。
+- git diff --check 和 Runbook Bash 语法检查通过。g1_train_cpu 缺少 isaaclab 和 isaacsim，执行真实预检入口得到完整 ModuleNotFoundError traceback 和退出码 1。四任务真实配置验证及 Gate 0 rollout、训练、导出待云端运行。
+
+云端预检与 Gate 0
+
+使用已准备资产的 Isaac Lab 2.3.0 / Isaac Sim 5.1.0 环境，在仓库根目录执行。
+
+export G1_URDF_PATH="$PWD/logs/g1_urdf/g1_29dof.urdf"
+export G1_AMP_MOTION_DIR="$PWD/logs/motion/lafan1_gmr/50hz_v2"
+python training/scripts/preflight_isaaclab.py --headless --motion_dir "$G1_AMP_MOTION_DIR" && \
+time python training/scripts/train.py --task G1-Locomotion-Rough-AmpDebug-v0 \
+  --headless --num-envs 64 --max-iterations 20 --seed 42 \
+  --motion_dir "$G1_AMP_MOTION_DIR" --log-dir "$(mktemp -d logs/v2_amp_debug_gate0_h1.XXXXXXXX)"
+
+上游实现
+
+- https://github.com/isaac-sim/IsaacLab/blob/v2.3.0/source/isaaclab/isaaclab/utils/configclass.py
+- https://github.com/isaac-sim/IsaacLab/blob/v2.3.0/source/isaaclab/isaaclab/app/app_launcher.py
+- https://github.com/isaac-sim/IsaacSim/blob/v5.1.0/source/extensions/isaacsim.simulation_app/isaacsim/simulation_app/simulation_app.py

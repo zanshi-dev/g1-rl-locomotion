@@ -55,17 +55,29 @@ def class_cfg(path, name):
     return next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
 
 
+def rough_env_for_test(scene):
+    # 用实例复制模拟 Isaac Lab 父配置的 post-init，再执行仓库的实际子类方法。
+    class ManagerBasedRLEnvCfg:
+        def __post_init__(self):
+            self.sim = deepcopy(self.sim)
+            self.scene = deepcopy(self.scene)
+
+    cls = class_cfg(ROUGH_CFG, "RoughEnvCfg")
+    cls.decorator_list = []
+    cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef)]
+    ns = {"ManagerBasedRLEnvCfg": ManagerBasedRLEnvCfg}
+    exec(compile(ast.Module(body=[cls], type_ignores=[]), str(ROUGH_CFG), "exec"), ns)
+    cfg = ns["RoughEnvCfg"]()
+    cfg.sim = NS(physx=NS())
+    cfg.scene = scene
+    cfg.__post_init__()
+    return cfg
+
+
 @pytest.fixture(scope="module")
 def rough_timing():
-    # 执行真实 __post_init__，用最少的配置对象替代 Isaac Sim。
-    method = next(node for node in class_cfg(ROUGH_CFG, "RoughEnvCfg").body
-                  if isinstance(node, ast.FunctionDef) and node.name == "__post_init__")
-    ns = {}
-    exec(compile(ast.Module(body=[method], type_ignores=[]), str(ROUGH_CFG), "exec"), ns)
-    cfg = NS(sim=NS(physx=NS()), scene=NS(terrain=NS(physics_material=None), contact_forces=NS(),
-             height_scanner=NS(), left_foot_scan=NS(), right_foot_scan=NS()))
-    ns["__post_init__"](cfg)
-    return cfg
+    return rough_env_for_test(NS(terrain=NS(physics_material=None), contact_forces=NS(),
+                                 height_scanner=NS(), left_foot_scan=NS(), right_foot_scan=NS()))
 
 
 def test_static_policy_allowlist():

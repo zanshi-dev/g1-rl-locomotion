@@ -42,20 +42,21 @@ class CurriculumsV2Cfg(CurriculumCfg):
 
 @configclass
 class CommandsV2Cfg(CommandsCfg):
-    base_velocity = CommandsCfg.base_velocity.replace(
-        limit_ranges=curriculums.CurriculumVelocityCommandCfg.Ranges(
+    def __post_init__(self):
+        super().__post_init__()
+        self.base_velocity.limit_ranges = curriculums.CurriculumVelocityCommandCfg.Ranges(
             lin_vel_x=COMMAND_MAX_V2[0], lin_vel_y=COMMAND_MAX_V2[1], ang_vel_z=COMMAND_MAX_V2[2],
-        ),
-    )
+        )
 
 
 @configclass
 class RewardsV2Cfg(RewardsCfg):
-    track_ang_vel_z = RewardsCfg.track_ang_vel_z.replace(
-        weight=1.25, params={**RewardsCfg.track_ang_vel_z.params, "std": 0.70},
-    )
-    joint_deviation_hip_roll_yaw = RewardsCfg.joint_deviation_hip_roll_yaw.replace(weight=-0.25)
-    joint_deviation_waists = RewardsCfg.joint_deviation_waists.replace(weight=-0.25)
+    def __post_init__(self):
+        super().__post_init__()
+        self.track_ang_vel_z.weight = 1.25
+        self.track_ang_vel_z.params["std"] = 0.70
+        self.joint_deviation_hip_roll_yaw.weight = -0.25
+        self.joint_deviation_waists.weight = -0.25
 
 
 @configclass
@@ -101,13 +102,16 @@ class RewardsAmpV2Cfg(RewardsV2Cfg):
     feet_clearance = None
     joint_deviation_arms = None
 
-    # 减轻骨盆高度与倾斜正则，给慢跑起伏和前倾留出空间。
-    base_height = RewardsV2Cfg.base_height.replace(weight=-1.0)
     base_linear_velocity = RewardTermCfg(func=core.lin_vel_z_l2, weight=-1.0)
-    upright = RewardsV2Cfg.upright.replace(weight=-2.5)
-    joint_deviation_hip_roll_yaw = RewardsV2Cfg.joint_deviation_hip_roll_yaw.replace(weight=-0.1)
-    joint_deviation_waists = RewardsV2Cfg.joint_deviation_waists.replace(weight=-0.1)
     joint_acc = RewardTermCfg(func=core.joint_acc_l2, weight=-2.5e-7)
+
+    def __post_init__(self):
+        super().__post_init__()
+        # 减轻骨盆高度与倾斜正则，给慢跑起伏和前倾留出空间。
+        self.base_height.weight = -1.0
+        self.upright.weight = -2.5
+        self.joint_deviation_hip_roll_yaw.weight = -0.1
+        self.joint_deviation_waists.weight = -0.1
 
 
 @configclass

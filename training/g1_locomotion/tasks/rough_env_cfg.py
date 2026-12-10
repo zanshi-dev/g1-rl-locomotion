@@ -126,10 +126,10 @@ class LocomotionSceneCfg(InteractiveSceneCfg):
 
 @configclass
 class LocomotionV2SceneCfg(LocomotionSceneCfg):
-    # BaselineV2 使用显式 xy 展平顺序，保留 v1 自定义 99 射线布局。
-    height_scanner = LocomotionSceneCfg.height_scanner.replace(
-        pattern_cfg=patterns.GridPatternCfg(size=(1.0, 0.8), resolution=0.1, ordering="xy"),
-    )
+    def __post_init__(self):
+        super().__post_init__()
+        # 父类先复制实例字段。v2 采用显式 xy 顺序，v1 保留原有布局。
+        self.height_scanner.pattern_cfg = patterns.GridPatternCfg(size=(1.0, 0.8), resolution=0.1, ordering="xy")
 
 
 @configclass
@@ -235,6 +235,7 @@ class RoughEnvCfg(ManagerBasedRLEnvCfg):
     curriculum: CurriculumCfg = CurriculumCfg()
 
     def __post_init__(self):
+        super().__post_init__()
         self.sim.dt = 0.005
         self.decimation = 4
         self.episode_length_s = 20.0
