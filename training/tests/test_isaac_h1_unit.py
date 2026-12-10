@@ -123,21 +123,26 @@ def worker(tmp_path):
 
         def close_app():
             print('closing app')
-            if mode in ('failure_fast_exit', 'close_fast_exit'):
+            if mode in ('failure_fast_exit', 'close_fast_exit', 'cleanup_fast_exit'):
                 os._exit(0)
-            if mode == 'failure':
+            if mode == 'close_signal':
+                import resource
+                import signal
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.kill(os.getpid(), signal.SIGSEGV)
+            if mode in ('failure', 'app_cleanup_failure'):
                 raise LookupError('app cleanup failed')
 
         class AppLauncher:
             def __init__(self, args, *, fast_shutdown):
-                assert fast_shutdown is False
+                assert fast_shutdown is True
                 if mode == 'launch_fast_exit':
                     os._exit(0)
                 self.app = NS(close=close_app)
 
         def close_env():
             print('closing env')
-            if mode in ('failure', 'cleanup_failure'):
+            if mode in ('failure', 'cleanup_failure', 'cleanup_fast_exit'):
                 raise ValueError('env cleanup failed')
 
         def main():
@@ -165,13 +170,13 @@ def worker(tmp_path):
 def test_isaac_supervisor_success_and_help(worker):
     success = worker("normal")
     assert success.returncode == 0 and not success.stderr
-    assert success.stdout.splitlines() == ["finished export", "closing env", "closing app"]
+    assert success.stdout.splitlines() == ["finished export", "closing env", "ISAAC WORK COMPLETED; closing Kit", "closing app"]
     help_result = worker("normal", "--help")
     assert help_result.returncode == 0 and "usage:" in help_result.stdout
     assert "closing app" not in help_result.stdout
 
 
-@pytest.mark.parametrize("mode", ["launch_fast_exit", "close_fast_exit", "failure_fast_exit"])
+@pytest.mark.parametrize("mode", ["launch_fast_exit", "failure_fast_exit", "cleanup_fast_exit"])
 def test_isaac_supervisor_rejects_fake_success(worker, mode):
     result = worker(mode)
     assert result.returncode == 1
@@ -190,4 +195,22 @@ def test_isaac_cleanup_keeps_primary_error(worker, mode, primary):
     if mode == "failure":
         assert "LookupError: app cleanup failed" in result.stderr
     assert result.stderr.strip().endswith(primary)
-    assert result.stdout.splitlines()[-2:] == ["closing env", "closing app"]
+    assert result.stdout.splitlines()[-3:] == ["closing env", "ISAAC WORK FAILED; closing Kit", "closing app"]
+
+
+def test_h2_accepts_successful_fast_shutdown(worker):
+    result = worker("close_fast_exit")
+    assert result.returncode == 0
+    assert "ISAAC WORK COMPLETED" in result.stdout
+
+
+def test_h2_rejects_sigsegv_after_completion(worker):
+    result = worker("close_signal")
+    assert result.returncode == 139
+    assert "ISAAC WORK COMPLETED" in result.stdout
+
+
+def test_h2_rejects_app_cleanup_failure(worker):
+    result = worker("app_cleanup_failure")
+    assert result.returncode == 1
+    assert "LookupError: app cleanup failed" in result.stderr

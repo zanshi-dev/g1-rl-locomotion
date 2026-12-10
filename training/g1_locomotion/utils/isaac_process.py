@@ -9,20 +9,26 @@ from contextlib import contextmanager
 from pathlib import Path
 
 _COMPLETION_ENV = "_G1_ISAAC_COMPLETION_FILE"
+_worker_completion = None
 
 
 def run_supervised(main):
+    global _worker_completion
     marker = os.environ.pop(_COMPLETION_ENV, None)
     if marker is not None:
-        main()
-        Path(marker).touch(exist_ok=False)
-        return 0
+        _worker_completion = Path(marker)
+        try:
+            main()
+            _worker_completion.touch(exist_ok=True)
+            return 0
+        finally:
+            _worker_completion = None
 
     # 每次启动使用独占完成标记，旧日志或 Kit 的退出码 0 不能算作成功。
     with tempfile.TemporaryDirectory(prefix="g1-isaac-") as directory:
         completion = Path(directory) / "complete"
         child_env = {**os.environ, _COMPLETION_ENV: str(completion)}
-        result = subprocess.run([sys.executable, "-u", *sys.argv], env=child_env, check=False)
+        result = subprocess.run([sys.executable, "-u", "-X", "faulthandler", *sys.argv], env=child_env, check=False)
         if result.returncode < 0:
             return 128 - result.returncode
         if result.returncode:
@@ -49,7 +55,7 @@ def isaac_session(args):
     callbacks = []
     failed = False
     try:
-        app = AppLauncher(args, fast_shutdown=False).app
+        app = AppLauncher(args, fast_shutdown=True).app
         callbacks.append(app.close)
         yield callbacks.append
     except BaseException:
@@ -59,10 +65,20 @@ def isaac_session(args):
         raise
     finally:
         cleanup_error = None
-        for close in reversed(callbacks):
+        for index in reversed(range(len(callbacks))):
+            close = callbacks[index]
             try:
+                if index == 0:
+                    if not failed and cleanup_error is None:
+                        print("ISAAC WORK COMPLETED; closing Kit", flush=True)
+                        if _worker_completion is not None:
+                            _worker_completion.touch(exist_ok=False)
+                    else:
+                        print("ISAAC WORK FAILED; closing Kit", flush=True)
                 close()
             except BaseException as exc:
+                if index == 0 and _worker_completion is not None:
+                    _worker_completion.unlink(missing_ok=True)
                 print("Error while closing the Isaac Sim session:", file=sys.stderr, flush=True)
                 traceback.print_exc()
                 if cleanup_error is None:
