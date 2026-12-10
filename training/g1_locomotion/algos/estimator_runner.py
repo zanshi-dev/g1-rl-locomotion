@@ -6,8 +6,9 @@ from rsl_rl.algorithms import PPO
 from rsl_rl.modules import ActorCritic, resolve_rnd_config
 from rsl_rl.runners import OnPolicyRunner
 
-from g1_locomotion.contracts import CRITIC_DIM, CRITIC_DIM_V2, ESTIMATOR_GT_DIM, JOINT_DIM, POLICY_DIM
+from g1_locomotion.contracts import AMP_STATE_DIM, CRITIC_DIM, CRITIC_DIM_V2, ESTIMATOR_GT_DIM, JOINT_DIM, POLICY_DIM
 from .estimator_actor_critic import EstimatorActorCritic
+from .estimator_amp_ppo import EstimatorAmpPPO
 from .estimator_ppo import EstimatorPPO
 
 
@@ -23,9 +24,9 @@ class EstimatorRunner(OnPolicyRunner):
         policy_name = policy_cfg.pop("class_name")
         algorithm_name = algorithm_cfg.pop("class_name")
         policy_type = {"ActorCritic": ActorCritic, "EstimatorActorCritic": EstimatorActorCritic}[policy_name]
-        algorithm_type = {"PPO": PPO, "EstimatorPPO": EstimatorPPO}[algorithm_name]
-        if (policy_type is EstimatorActorCritic) != (algorithm_type is EstimatorPPO):
-            raise ValueError("EstimatorActorCritic and EstimatorPPO must be enabled together")
+        algorithm_type = {"PPO": PPO, "EstimatorPPO": EstimatorPPO, "EstimatorAmpPPO": EstimatorAmpPPO}[algorithm_name]
+        if (policy_type is EstimatorActorCritic) != issubclass(algorithm_type, EstimatorPPO):
+            raise ValueError("EstimatorActorCritic requires EstimatorPPO or EstimatorAmpPPO, and vice versa")
         critic_group = groups["critic"][0]
         dims = {"policy": (POLICY_DIM,)}
         if critic_group == "critic":
@@ -38,6 +39,10 @@ class EstimatorRunner(OnPolicyRunner):
             value = obs.get(group)
             if value is None or value.ndim != 2 or value.shape[-1] not in widths:
                 raise ValueError(f"Expected {group} [num_envs, width] with width in {widths}")
+        if algorithm_type is EstimatorAmpPPO and algorithm_cfg.get("amp_cfg") is not None:
+            amp = obs.get("amp")
+            if amp is None or amp.shape != (self.env.num_envs, AMP_STATE_DIM):
+                raise ValueError(f"Expected amp [num_envs, {AMP_STATE_DIM}]")
         policy = policy_type(obs, groups, self.env.num_actions, **policy_cfg)
         alg = algorithm_type(policy, device=self.device, multi_gpu_cfg=self.multi_gpu_cfg, **algorithm_cfg)
         alg.init_storage("rl", self.env.num_envs, self.num_steps_per_env, obs, [self.env.num_actions])
@@ -49,4 +54,15 @@ class EstimatorRunner(OnPolicyRunner):
         # 纯 CPU 导出所需网络元数据随 checkpoint 保存，不依赖 Isaac 环境配置。
         metadata = dict(infos or {})
         metadata["g1_export"] = self.export_config
+        if hasattr(self.alg, "amp_state_dict"):
+            state = self.alg.amp_state_dict()
+            if state is not None:
+                metadata["amp_state_dict"] = state
         super().save(path, infos=metadata)
+
+    def load(self, path, load_optimizer=True, map_location=None):
+        infos = super().load(path, load_optimizer=load_optimizer, map_location=map_location)
+        amp_state = (infos or {}).get("amp_state_dict")
+        if amp_state is not None and hasattr(self.alg, "load_amp_state_dict"):
+            self.alg.load_amp_state_dict(amp_state, load_optimizer=load_optimizer)
+        return infos
