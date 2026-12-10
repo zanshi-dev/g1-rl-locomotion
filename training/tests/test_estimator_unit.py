@@ -115,7 +115,9 @@ def test_isaac_cfg_limits_match_mjcf(rough_timing):
     ns = {"os": __import__("os"), "Path": Path, "SDK_JOINT_NAMES": SDK_JOINT_NAMES,
           "sim_utils": FakeConfig(), "ArticulationCfg": FakeConfig(),
           "DelayedPDActuatorCfg": FakeConfig()}
-    body = [node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
+    v1_end = next(i for i, node in enumerate(tree.body) if isinstance(node, ast.Assign)
+                  and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "G1_EXPLICIT_CFG")
+    body = [node for node in tree.body[:v1_end + 1] if not isinstance(node, (ast.Import, ast.ImportFrom))]
     exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), ns)
     # UnitreeUrdfFileCfg 的参考值。测试可在没有本地 .ref_api 的检出中运行。
     assert ns["G1_EXPLICIT_CFG"]["spawn"]["articulation_props"] == {

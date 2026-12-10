@@ -4,7 +4,7 @@ import torch
 from isaaclab.envs import mdp
 from isaaclab.utils import configclass
 
-from g1_locomotion.contracts import COMMAND_AXES, COMMAND_MAX, COMMAND_START
+from g1_locomotion.contracts import COMMAND_AXES, COMMAND_MAX, COMMAND_MAX_V2, COMMAND_START
 
 
 @configclass
@@ -98,3 +98,58 @@ def cmd_level_xy(env, env_ids, command_name):
 def cmd_level_yaw(env, env_ids, command_name):
     _update_command_levels(env, env_ids, command_name)
     return getattr(env, "cmd_level_yaw", 0)
+
+
+def _command_level_v2(env, env_ids, command_name, state_name, reward_name, threshold, axes):
+    window_steps = 500
+    min_episodes = max(16, env.num_envs // 16)
+    min_elapsed_s = 2.0
+    levels = 10
+    state = getattr(env, state_name, None)
+    if state is None:
+        with torch.inference_mode(False):
+            stats = torch.zeros(4, device=env.episode_length_buf.device)
+        state = dict(level=0, last_check=0, last_score=None, last_survival=None, stats=stats)
+        setattr(env, state_name, state)
+    if state["level"] == levels:
+        return float(levels)
+
+    elapsed = env.episode_length_buf[env_ids] * env.step_dt
+    active = elapsed > 0
+    valid = active & (elapsed >= min_elapsed_s)
+    survived = active & ~env.termination_manager.terminated[env_ids]
+    avg_rate = _tracking_score(env, env_ids, elapsed, reward_name)
+    stats = state["stats"]
+    # 早摔回合进入存活分母；跟踪均值只统计达到最短时长的回合。
+    stats.add_(torch.stack((torch.where(valid, avg_rate, 0.0).sum(), valid.sum(), survived.sum(), active.sum())))
+    step = env.common_step_counter
+    if step - state["last_check"] < window_steps:
+        return float(state["level"])
+    score = stats[0] / stats[1].clamp_min(1)
+    survival = stats[2] / stats[3].clamp_min(1)
+    # 门槛和统计张量使用同一浮点类型，避免转成 Python 标量后在阈值边界错判。
+    eligible = (score >= threshold) & (survival >= 0.70)
+    valid_count, last_score, last_survival, promote = torch.stack((stats[1], score, survival, eligible)).tolist()
+    if valid_count < min_episodes:
+        return float(state["level"])
+
+    state.update(last_check=step, last_score=last_score, last_survival=last_survival)
+    stats.zero_()
+    if promote:
+        state["level"] += 1
+        level = state["level"]
+        ranges = env.command_manager.get_term(command_name).cfg.ranges
+        for axis in axes:
+            start, goal = COMMAND_START[axis], COMMAND_MAX_V2[axis]
+            bounds = goal if level == levels else tuple(a + (b - a) * level / levels
+                                                        for a, b in zip(start, goal, strict=True))
+            setattr(ranges, COMMAND_AXES[axis], bounds)
+    return float(state["level"])
+
+
+def cmd_level_xy_v2(env, env_ids, command_name):
+    return _command_level_v2(env, env_ids, command_name, "g1_xy_cmd_state_v2", "track_lin_vel_xy", 0.75, (0, 1))
+
+
+def cmd_level_yaw_v2(env, env_ids, command_name):
+    return _command_level_v2(env, env_ids, command_name, "g1_yaw_cmd_state_v2", "track_ang_vel_z", 0.65, (2,))

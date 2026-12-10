@@ -4,7 +4,7 @@ import torch
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils.math import quat_apply_yaw
 
-from g1_locomotion.contracts import DR_NOMINAL
+from g1_locomotion.contracts import DR_NOMINAL, DR_NOMINAL_V2
 
 PD_GAIN_SCALE_RANGE = (0.85, 1.15)
 
@@ -82,3 +82,32 @@ def push_velocity(env, env_ids, asset_cfg: SceneEntityCfg):
     velocity[:, :3] += quat_apply_yaw(asset.data.root_quat_w[ids], body_delta)
     asset.write_root_velocity_to_sim(velocity, env_ids=ids)
     dr_parameters(env)[ids, 7:10] = body_delta
+
+
+def dr_buffer_v2(env):
+    if not hasattr(env, "g1_dr_parameters_v2"):
+        existing = dr_parameters(env)
+        with torch.inference_mode(False):
+            cache = existing.new_tensor(DR_NOMINAL_V2).repeat(env.num_envs, 1)
+            cache[:, :len(DR_NOMINAL)].copy_(existing)
+        env.g1_dr_parameters_v2 = cache
+        # 让原有事件写入同一存储，v1 读取仍为 10 维。
+        env.g1_dr_parameters = cache[:, :len(DR_NOMINAL)]
+    return env.g1_dr_parameters_v2
+
+
+def randomize_armature(env, env_ids, asset_cfg: SceneEntityCfg, scale_range=(0.85, 1.35)):
+    """Startup event for PhysX armature and the corresponding privileged DR cache."""
+    asset = env.scene[asset_cfg.name]
+    ids = torch.arange(env.num_envs, device=env.device)
+    if env_ids is not None:
+        if isinstance(env_ids, torch.Tensor):
+            env_ids = env_ids.to(env.device)
+        ids = ids[env_ids]
+    if ids.numel() == 0:
+        return
+    nominal = asset.data.default_joint_armature[ids][:, asset_cfg.joint_ids]
+    scale = nominal.new_empty((ids.numel(), 1)).uniform_(*scale_range)
+    # 从名义惯量每次独立采样，避免重复调用时累乘。
+    asset.write_joint_armature_to_sim(nominal * scale, joint_ids=asset_cfg.joint_ids, env_ids=ids)
+    dr_buffer_v2(env)[ids, 12] = scale[:, 0]

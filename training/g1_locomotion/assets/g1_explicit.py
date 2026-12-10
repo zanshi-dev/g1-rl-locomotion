@@ -9,6 +9,8 @@ from isaaclab.assets import ArticulationCfg
 
 from g1_locomotion.contracts import SDK_JOINT_NAMES
 
+from .delayed_dc_motor import DelayedDCMotorActuatorCfg
+
 UNITREE_ROS_DIR = Path(os.environ.get("UNITREE_ROS_DIR", "/root/sj-tmp/work/unitree_ros")).expanduser()
 G1_URDF = UNITREE_ROS_DIR / "robots/g1_description/g1_29dof_rev_1_0.urdf"
 
@@ -82,5 +84,46 @@ G1_EXPLICIT_CFG = ArticulationCfg(
             armature={name: _waist_armature if name.startswith("waist_") else 0.01 for name in _other},
         ),
         "W4010-25": motor(_wrist, 5.0, 22.0, 40.0, 1.0),
+    },
+)
+
+G1_URDF_V2 = Path(os.environ.get("G1_URDF_PATH") or
+                  UNITREE_ROS_DIR / "robots/g1_description/g1_29dof.urdf").expanduser()
+
+# 从 v1 解析每个关节的名义增益与转子惯量，v2 仅重新划分硬件组。
+_v1_motor_by_joint = {
+    name: group for group in G1_EXPLICIT_CFG.actuators.values() for name in group.joint_names_expr
+}
+
+
+def _v2_motor(joints, effort, speed, coulomb, viscous):
+    gains = {}
+    for field in ("stiffness", "damping", "armature"):
+        gains[field] = {}
+        for name in joints:
+            nominal = getattr(_v1_motor_by_joint[name], field)
+            gains[field][name] = nominal[name] if isinstance(nominal, dict) else nominal
+    return DelayedDCMotorActuatorCfg(
+        joint_names_expr=joints, effort_limit=effort, effort_limit_sim=effort, velocity_limit=speed,
+        velocity_limit_sim=speed, saturation_effort=1.2 * effort,
+        coulomb_friction_range=coulomb, viscous_friction_range=viscous,
+        # 摩擦由显式执行器计算，PhysX 不重复施加同类关节摩擦。
+        friction=0.0, dynamic_friction=0.0, viscous_friction=0.0,
+        **gains,
+    )
+
+
+_hip_roll = [name for name in _hip_roll_and_knee if "_hip_roll_" in name]
+_knees = [name for name in _hip_roll_and_knee if "_knee_" in name]
+_arms = [name for name in _other if name not in _parallel]
+
+G1_EXPLICIT_V2_CFG = G1_EXPLICIT_CFG.replace(
+    spawn=G1_EXPLICIT_CFG.spawn.replace(asset_path=str(G1_URDF_V2)),
+    actuators={
+        "N7520-14.3": _v2_motor(_hip_and_yaw + _hip_roll, 88.0, 32.0, (0.05, 0.35), (0.01, 0.08)),
+        "N7520-22.5": _v2_motor(_knees, 139.0, 20.0, (0.05, 0.40), (0.01, 0.08)),
+        "N5020-16-parallel": _v2_motor(_parallel, 50.0, 37.0, (0.03, 0.25), (0.01, 0.06)),
+        "N5020-16-arm": _v2_motor(_arms, 25.0, 37.0, (0.03, 0.20), (0.01, 0.05)),
+        "W4010-25": _v2_motor(_wrist, 5.0, 22.0, (0.01, 0.08), (0.005, 0.03)),
     },
 )

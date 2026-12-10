@@ -6,8 +6,9 @@ from isaaclab.managers import ObservationGroupCfg, ObservationTermCfg, SceneEnti
 from isaaclab.utils import configclass
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg
 
-from g1_locomotion.contracts import HEIGHT_CENTER, HEIGHT_SHAPE, HISTORY, POLICY_JOINT_NAMES
-from .events import dr_parameters
+from g1_locomotion.contracts import AMP_KEY_BODIES, HEIGHT_CENTER, HEIGHT_SHAPE, HISTORY, POLICY_JOINT_NAMES
+from .amp_state import build_amp_state_77
+from .events import dr_buffer_v2, dr_parameters
 
 FOOT_NAMES = ("left_ankle_roll_link", "right_ankle_roll_link")
 
@@ -105,3 +106,41 @@ class ObservationsCfg:
     policy: PolicyCfg = PolicyCfg()
     critic: CriticCfg = CriticCfg()
     estimator_gt: EstimatorGtCfg = EstimatorGtCfg()
+
+
+def dr_parameters_v2(env):
+    cache = dr_buffer_v2(env)
+    motors = [actuator for actuator in env.scene["robot"].actuators.values()
+              if hasattr(actuator, "_coulomb_friction") and hasattr(actuator, "_viscous_friction")]
+    if motors:
+        cache[:, 10:11] = torch.stack([motor._coulomb_friction for motor in motors]).mean(dim=0)
+        cache[:, 11:12] = torch.stack([motor._viscous_friction for motor in motors]).mean(dim=0)
+    else:
+        cache[:, 10:12] = 0.0
+    return cache
+
+
+def amp_state_77(env, asset_cfg, key_body_cfg, sensor_cfg=None):
+    if asset_cfg.name != key_body_cfg.name:
+        raise ValueError("AMP joints and key bodies must belong to the same articulation")
+    robot = env.scene[asset_cfg.name]
+    if not hasattr(env, "g1_amp_state_ids"):
+        env.g1_amp_state_ids = {}
+    if asset_cfg.name not in env.g1_amp_state_ids:
+        joint_ids, _ = robot.find_joints(list(POLICY_JOINT_NAMES), preserve_order=True)
+        body_ids, _ = robot.find_bodies(list(AMP_KEY_BODIES), preserve_order=True)
+        env.g1_amp_state_ids[asset_cfg.name] = (
+            torch.as_tensor(joint_ids, device=env.device, dtype=torch.long),
+            torch.as_tensor(body_ids, device=env.device, dtype=torch.long),
+        )
+    joint_ids, body_ids = env.g1_amp_state_ids[asset_cfg.name]
+    sensor = env.scene.sensors.get("height_scanner") if sensor_cfg is None else env.scene[sensor_cfg.name]
+    ground_z = None
+    if sensor is not None:
+        hit_z = sensor.data.ray_hits_w[:, HEIGHT_CENTER, 2]
+        ground_z = torch.where(torch.isfinite(hit_z), hit_z, 0.0)
+    data = robot.data
+    # 使用连杆原点的速度，与 50 Hz 参考动作导出的物理量一致。
+    return build_amp_state_77(data.joint_pos.index_select(1, joint_ids), data.joint_vel.index_select(1, joint_ids),
+                              data.root_link_pos_w, data.root_link_quat_w, data.root_link_lin_vel_w,
+                              data.root_link_ang_vel_w, data.body_link_pos_w.index_select(1, body_ids), ground_z)
