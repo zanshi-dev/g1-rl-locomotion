@@ -85,12 +85,13 @@ class RoughAmpFullV2RunnerCfg(RoughBaselineV2RunnerCfg):
         self.algorithm["class_name"] = "EstimatorAmpPPO"
         self.algorithm["amp_cfg"] = {
             "motion_dir": default_amp_motion_dir(),
-            "style_weight": 1.5,
-            "gp_weight": 10.0,
-            "disc_lr": 1e-4,
+            "style_weight": 2.5,
+            "gp_weight": 20.0,
+            "disc_lr": 3e-5,
             "disc_hidden_dims": (512, 256),
-            "disc_updates": 2,
-            "disc_batch_size": 2048,
+            "disc_updates": 1,
+            "disc_batch_size": 512,
+            "disc_input_noise_std": 0.20,
             "replay_capacity": 200_000,
             "step_dt": 0.02,
             "use_amp_symmetry": True,

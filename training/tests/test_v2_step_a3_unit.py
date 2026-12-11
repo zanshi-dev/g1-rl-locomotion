@@ -156,15 +156,18 @@ def test_discriminator_rewards_and_optimizer_groups():
         assert groups[id(param)] == (0.0 if name.endswith("bias") else 1e-2 if name.startswith("logit") else 1e-4)
 
 
-def test_r1_has_finite_nonzero_gradients_for_trunk_and_logit():
+@pytest.mark.parametrize("input_noise_std", [0.0, 0.20])
+def test_r1_has_finite_nonzero_gradients_for_trunk_and_logit(input_noise_std):
     torch.manual_seed(21)
     disc = AMPDiscriminator(hidden_dims=(12, 8))
     s, sn, e, en = (torch.randn(16, AMP_STATE_DIM) for _ in range(4))
     inputs = (s, sn, e, en)
     params = (disc.trunk[0].weight, disc.logit.weight)
-    without_gp, metrics0 = disc.compute_loss(*inputs, gp_weight=0.0)
+    torch.manual_seed(22)
+    without_gp, metrics0 = disc.compute_loss(*inputs, gp_weight=0.0, input_noise_std=input_noise_std)
     grad0 = torch.autograd.grad(without_gp, params)
-    with_gp, metrics = disc.compute_loss(*inputs, gp_weight=10.0)
+    torch.manual_seed(22)
+    with_gp, metrics = disc.compute_loss(*inputs, gp_weight=10.0, input_noise_std=input_noise_std)
     grad = torch.autograd.grad(with_gp, params)
     assert metrics0["amp_gp_loss"] == 0.0
     assert metrics["amp_gp_loss"] > 0 and metrics["amp_disc_loss"] > 0
@@ -173,6 +176,37 @@ def test_r1_has_finite_nonzero_gradients_for_trunk_and_logit():
     for plain, penalized in zip(grad0, grad, strict=True):
         penalty = penalized - plain
         assert torch.isfinite(penalty).all() and penalty.norm() > 1e-6
+
+
+def test_discriminator_adds_independent_noise_after_normalization(monkeypatch):
+    torch.manual_seed(23)
+    disc = AMPDiscriminator(hidden_dims=(12, 8))
+    s, sn, e, en = (torch.randn(16, AMP_STATE_DIM) for _ in range(4))
+    expert, policy = torch.cat((e, en), dim=-1), torch.cat((s, sn), dim=-1)
+    clean_rms = RunningMeanStd()
+    clean_rms.update(torch.cat((expert, policy)))
+    original_randn_like = torch.randn_like
+    noise = []
+
+    def draw(x):
+        noise.append(original_randn_like(x))
+        return noise[-1]
+
+    inputs = []
+    monkeypatch.setattr(torch, "randn_like", draw)
+    disc.register_forward_pre_hook(lambda _, args: inputs.append(args[0]))
+    disc.compute_loss(s, sn, e, en, input_noise_std=0.20)
+    assert len(noise) == len(inputs) == 2
+    assert not torch.equal(noise[0], noise[1])
+    assert inputs[0].is_leaf and inputs[0].requires_grad
+    for raw, sample, actual in zip((expert, policy), noise, inputs, strict=True):
+        torch.testing.assert_close(actual, clean_rms.normalize(raw) + 0.20 * sample, rtol=0, atol=0)
+    for key, value in clean_rms.state_dict().items():
+        assert torch.equal(value, disc.rms.state_dict()[key])
+
+    disc.predict_style_reward(s, sn, style_weight=2.5, step_dt=0.02)
+    assert len(noise) == 2
+    assert torch.equal(inputs[-1], clean_rms.normalize(policy))
 
 
 class CpuEnv:
@@ -190,13 +224,14 @@ class CpuEnv:
         return TensorDict(data, batch_size=[n])
 
 
-def amp_runner(motion_dir, use_amp_symmetry, env=None):
+def amp_runner(motion_dir, use_amp_symmetry, env=None, **amp_overrides):
     cfg = RoughBaselineV2RunnerCfg(num_steps_per_env=2)
     cfg.policy.update(actor_hidden_dims=[24, 12], critic_hidden_dims=[24, 12])
     cfg.algorithm.update(class_name="EstimatorAmpPPO", num_learning_epochs=1, num_mini_batches=2)
     if motion_dir is not None:
         cfg.algorithm["amp_cfg"] = dict(motion_dir=str(motion_dir), use_amp_symmetry=use_amp_symmetry,
                                         disc_hidden_dims=(24, 12), disc_batch_size=6, replay_capacity=19)
+        cfg.algorithm["amp_cfg"].update(amp_overrides)
     runner = EstimatorRunner(CpuEnv() if env is None else env, cfg.to_dict())
     runner.logger_type = cfg.logger  # CPU 夹具不调用会设置 logger_type 的 learn()。
     return runner
@@ -246,14 +281,15 @@ def test_amp_runner_rollout_update_resume_and_export(tmp_path, monkeypatch, enab
     original_loss = alg.amp_discriminator.compute_loss
     seen = []
 
-    def check_batch(s, sn, e, en, gp_weight):
+    def check_batch(s, sn, e, en, gp_weight, *, input_noise_std):
         width = alg.disc_batch_size
         assert len(s) == len(e) == width * (2 if enabled_symmetry else 1)
         if enabled_symmetry:
             assert torch.equal(s[width:], mirror_amp_state_77(s[:width]))
             assert torch.equal(sn[width:], mirror_amp_state_77(sn[:width]))
         seen.append(len(s))
-        return original_loss(s, sn, e, en, gp_weight)
+        assert input_noise_std == 0.0
+        return original_loss(s, sn, e, en, gp_weight, input_noise_std=input_noise_std)
 
     monkeypatch.setattr(alg.amp_discriminator, "compute_loss", check_batch)
     metrics = alg.update()
@@ -303,6 +339,34 @@ def test_amp_runner_rollout_update_resume_and_export(tmp_path, monkeypatch, enab
     ]
     names = [n.name for n in graph.node] + [x.name for x in graph.initializer]
     assert not any(token in name.lower() for name in names for token in ("discriminator", "logit", "amp", "rms"))
+
+
+def test_amp_update_forwards_discriminator_noise(tmp_path, monkeypatch):
+    write_clip(tmp_path / "a.npz", 0.1, 8)
+    alg = amp_runner(tmp_path, False, disc_input_noise_std=0.20).alg
+    s, sn = alg.amp_loader.sample(6)
+    alg.amp_replay.insert(s, sn)
+    original_loss = alg.amp_discriminator.compute_loss
+    seen = []
+
+    def check_noise(*args, input_noise_std):
+        seen.append(input_noise_std)
+        return original_loss(*args, input_noise_std=input_noise_std)
+
+    monkeypatch.setattr(alg.amp_discriminator, "compute_loss", check_noise)
+    assert alg._update_discriminator().isfinite().all()
+    assert seen == [0.20]
+
+
+@pytest.mark.parametrize("invalid", [-0.1, float("nan"), float("inf"), -float("inf")])
+def test_discriminator_noise_std_rejects_invalid_values(tmp_path, invalid):
+    disc = AMPDiscriminator(hidden_dims=(12, 8))
+    batch = torch.zeros(1, AMP_STATE_DIM)
+    with pytest.raises(ValueError, match="input_noise_std must be finite and nonnegative"):
+        disc.compute_loss(batch, batch, batch, batch, input_noise_std=invalid)
+    assert disc.rms.count.item() == 0
+    with pytest.raises(ValueError, match="disc_input_noise_std must be finite and nonnegative"):
+        amp_runner(tmp_path, False, disc_input_noise_std=invalid)
 
 
 def test_runner_amp_validation_and_disabled_mode(tmp_path):

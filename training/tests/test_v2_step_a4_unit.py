@@ -113,7 +113,8 @@ def test_amp_rewards_remove_manual_gait_and_keep_tracking_and_safety():
     baseline = post_init_assignments(classes["RewardsV2Cfg"])
     amp_overrides = post_init_assignments(classes["RewardsAmpV2Cfg"])
     rough = _fields(_classes(TASKS / "rough_env_cfg.py")["RewardsCfg"])
-    assert all(ast.literal_eval(amp[key]) is None for key in ("gait", "feet_clearance", "joint_deviation_arms"))
+    assert set(amp) == {"gait", "feet_clearance", "joint_deviation_arms", "base_height"}
+    assert all(ast.literal_eval(value) is None for value in amp.values())
     inherited = ("track_lin_vel_xy", "track_ang_vel_z", "alive", "energy", "action_rate", "joint_limits",
                  "feet_slide", "undesired_contacts")
     assert all(key in rough and key not in amp for key in inherited)
@@ -125,13 +126,10 @@ def test_amp_rewards_remove_manual_gait_and_keep_tracking_and_safety():
     assert ast.literal_eval(baseline["self.track_ang_vel_z.weight"]) == 1.25
     assert ast.literal_eval(baseline["self.track_ang_vel_z.params['std']"]) == 0.70
     assert {key: ast.literal_eval(value) for key, value in amp_overrides.items()} == {
-        "self.base_height.weight": -1.0, "self.upright.weight": -2.5,
+        "self.upright.weight": -2.5,
         "self.joint_deviation_hip_roll_yaw.weight": -0.1, "self.joint_deviation_waists.weight": -0.1,
     }
-    assert ast.literal_eval(_kwargs(amp["base_linear_velocity"])["weight"]) == -1.0
-    assert ast.literal_eval(_kwargs(amp["joint_acc"])["weight"]) == -2.5e-7
-    assert ast.unparse(_kwargs(amp["base_linear_velocity"])["func"]) == "core.lin_vel_z_l2"
-    assert ast.unparse(_kwargs(amp["joint_acc"])["func"]) == "core.joint_acc_l2"
+    assert ast.literal_eval(_kwargs(rough["base_height"])["weight"]) == -10.0
 
 
 def test_amp_runner_presets_differ_only_by_declared_variables():
@@ -145,8 +143,9 @@ def test_amp_runner_presets_differ_only_by_declared_variables():
     }
     assert full["algorithm"]["class_name"] == "EstimatorAmpPPO"
     assert full["algorithm"]["amp_cfg"] == {
-        "motion_dir": default_amp_motion_dir(), "style_weight": 1.5, "gp_weight": 10.0, "disc_lr": 1e-4,
-        "disc_hidden_dims": (512, 256), "disc_updates": 2, "disc_batch_size": 2048, "replay_capacity": 200_000,
+        "motion_dir": default_amp_motion_dir(), "style_weight": 2.5, "gp_weight": 20.0, "disc_lr": 3e-5,
+        "disc_hidden_dims": (512, 256), "disc_updates": 1, "disc_batch_size": 512, "replay_capacity": 200_000,
+        "disc_input_noise_std": 0.20,
         "step_dt": 0.02, "use_amp_symmetry": True, "disc_max_grad_norm": 5.0,
     }
     assert no_sym["algorithm"].pop("symmetry_cfg") is None
@@ -155,7 +154,7 @@ def test_amp_runner_presets_differ_only_by_declared_variables():
     assert debug["algorithm"]["amp_cfg"]["disc_batch_size"] == 64
     assert debug["algorithm"]["amp_cfg"]["replay_capacity"] == 4096
     debug["max_iterations"] = 3500
-    debug["algorithm"]["amp_cfg"].update(disc_batch_size=2048, replay_capacity=200_000)
+    debug["algorithm"]["amp_cfg"].update(disc_batch_size=512, replay_capacity=200_000)
     assert debug == full
     full["algorithm"].pop("symmetry_cfg")
     full["algorithm"]["amp_cfg"].pop("use_amp_symmetry")

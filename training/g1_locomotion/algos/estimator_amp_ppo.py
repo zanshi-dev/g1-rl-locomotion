@@ -27,6 +27,9 @@ class EstimatorAmpPPO(EstimatorPPO):
         disc_lr = float(amp_cfg.get("disc_lr", 1e-4))
         self.disc_updates = amp_cfg.get("disc_updates", 2)
         self.disc_batch_size = amp_cfg.get("disc_batch_size", 2048)
+        self.disc_input_noise_std = float(amp_cfg.get("disc_input_noise_std", 0.0))
+        if not math.isfinite(self.disc_input_noise_std) or self.disc_input_noise_std < 0.0:
+            raise ValueError("disc_input_noise_std must be finite and nonnegative")
         if (not all(math.isfinite(x) and x >= 0.0 for x in (self.style_weight, self.gp_weight))
                 or not all(math.isfinite(x) and x > 0.0 for x in (disc_lr, self.step_dt, self.disc_max_grad_norm))
                 or not isinstance(self.disc_batch_size, int) or self.disc_batch_size <= 0
@@ -93,7 +96,9 @@ class EstimatorAmpPPO(EstimatorPPO):
             policy = torch.cat((policy, mirror_amp_state_77(policy)))
             policy_next = torch.cat((policy_next, mirror_amp_state_77(policy_next)))
         expert, expert_next = self.amp_loader.sample(len(policy))
-        loss, metrics = self.amp_discriminator.compute_loss(policy, policy_next, expert, expert_next, self.gp_weight)
+        loss, metrics = self.amp_discriminator.compute_loss(
+            policy, policy_next, expert, expert_next, self.gp_weight, input_noise_std=self.disc_input_noise_std,
+        )
         self.amp_optimizer.zero_grad()
         loss.backward()
         if self.is_multi_gpu:

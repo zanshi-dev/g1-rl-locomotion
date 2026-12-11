@@ -1,5 +1,7 @@
 """AMP transition discriminator, streaming normalization and replay storage."""
 
+import math
+
 import torch
 from torch import nn
 
@@ -137,17 +139,24 @@ class AMPDiscriminator(nn.Module):
         raw = (1.0 - 0.25 * (logits - 1.0).square()).clamp_min(0.0)
         return style_weight * raw * step_dt, raw
 
-    def compute_loss(self, policy_s, policy_sn, expert_s, expert_sn, gp_weight=10.0):
+    def compute_loss(self, policy_s, policy_sn, expert_s, expert_sn, gp_weight=10.0, input_noise_std: float = 0.0):
+        if not math.isfinite(input_noise_std) or input_noise_std < 0.0:
+            raise ValueError("input_noise_std must be finite and nonnegative")
         policy = torch.cat((policy_s, policy_sn), dim=-1).detach()
         expert = torch.cat((expert_s, expert_sn), dim=-1).detach()
         if len(policy) == 0 or policy.shape != expert.shape:
             raise ValueError("AMP loss requires equal nonempty policy and expert batches")
         self.rms.update(torch.cat((expert, policy), dim=0), distributed=self.sync_statistics)
-        expert = self.rms.normalize(expert).detach().requires_grad_(True)
+        expert = self.rms.normalize(expert)
         policy = self.rms.normalize(policy)
+        if input_noise_std > 0.0:
+            # 噪声仅用于训练判别器，归一化统计与风格奖励仍使用原始转移。
+            expert = expert + torch.randn_like(expert) * input_noise_std
+            policy = policy + torch.randn_like(policy) * input_noise_std
+        expert = expert.detach().requires_grad_(True)
         exp_logit, pol_logit = self(expert), self(policy)
         disc_loss = 0.5 * ((exp_logit - 1.0).square().mean() + (pol_logit + 1.0).square().mean())
-        # R1 对归一化后的专家输入求导，保留梯度图以更新判别器权重。
+        # R1 对判别器实际收到的专家输入求导，保留梯度图以更新权重。
         gradient = torch.autograd.grad(exp_logit.sum(), expert, create_graph=True, retain_graph=True,
                                        only_inputs=True)[0]
         gp_loss = 0.5 * gp_weight * gradient.square().sum(dim=-1).mean()

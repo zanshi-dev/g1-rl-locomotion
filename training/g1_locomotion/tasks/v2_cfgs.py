@@ -1,8 +1,7 @@
 """BaselineV2 and AMP environment configurations."""
 
-from isaaclab.envs import mdp as core
 from isaaclab.managers import (
-    CurriculumTermCfg, EventTermCfg, ObservationGroupCfg, ObservationTermCfg, RewardTermCfg, SceneEntityCfg,
+    CurriculumTermCfg, EventTermCfg, ObservationGroupCfg, ObservationTermCfg, SceneEntityCfg,
 )
 from isaaclab.utils import configclass
 
@@ -102,13 +101,11 @@ class RewardsAmpV2Cfg(RewardsV2Cfg):
     feet_clearance = None
     joint_deviation_arms = None
 
-    base_linear_velocity = RewardTermCfg(func=core.lin_vel_z_l2, weight=-1.0)
-    joint_acc = RewardTermCfg(func=core.joint_acc_l2, weight=-2.5e-7)
+    # 专家采用屈膝步态，取消固定骨盆高度目标。
+    base_height = None
 
     def __post_init__(self):
         super().__post_init__()
-        # 减轻骨盆高度与倾斜正则，给慢跑起伏和前倾留出空间。
-        self.base_height.weight = -1.0
         self.upright.weight = -2.5
         self.joint_deviation_hip_roll_yaw.weight = -0.1
         self.joint_deviation_waists.weight = -0.1

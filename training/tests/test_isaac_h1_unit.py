@@ -56,8 +56,6 @@ def test_isaac_config_inheritance_and_instance_isolation():
         "patterns": NS(GridPatternCfg=NS),
         "curriculums": NS(CurriculumVelocityCommandCfg=NS(Ranges=NS)),
         "COMMAND_MAX_V2": COMMAND_MAX_V2,
-        "RewardTermCfg": NS,
-        "core": NS(lin_vel_z_l2="lin_vel_z_l2", joint_acc_l2="joint_acc_l2"),
     }
     for file, names in (("rough_env_cfg.py", ("LocomotionV2SceneCfg",)),
                         ("v2_cfgs.py", ("LocomotionAmpV2SceneCfg", "CommandsV2Cfg", "RewardsV2Cfg", "RewardsAmpV2Cfg"))):
@@ -71,6 +69,7 @@ def test_isaac_config_inheritance_and_instance_isolation():
     amp.joint_deviation_waists.weight = -10.0
     assert amp.track_ang_vel_z.weight == 1.25 and amp.track_ang_vel_z.params["std"] == 0.70
     assert amp.gait is amp.feet_clearance is amp.joint_deviation_arms is None
+    assert amp.base_height is None and baseline.base_height.weight == -10.0
     assert baseline.track_ang_vel_z.params == {"std": 0.70, "command_name": "base_velocity"}
     assert baseline.gait and baseline.joint_deviation_waists.weight == -0.25
     legacy = ns["RewardsCfg"]()

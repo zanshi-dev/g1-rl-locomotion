@@ -54,6 +54,7 @@ def check_task(task, spec, motion_dir):
     require((env.rewards.track_ang_vel_z.weight, env.rewards.track_ang_vel_z.params["std"]) == (1.25, 0.70),
             "yaw reward")
     require((env.rewards.gait is None) == is_amp and (env.rewards.feet_clearance is None) == is_amp, "gait rewards")
+    require((env.rewards.base_height is None) == is_amp, "pelvis height reward")
 
     require(agent.max_iterations == (20 if is_debug else 3500), "max_iterations")
     require(agent.obs_groups == {"policy": ["policy"], "critic": ["critic"]}, "Actor/Critic observation routing")
@@ -74,7 +75,7 @@ def check_task(task, spec, motion_dir):
         require(params["sensor_cfg"].name == "height_scanner", "AMP ground sensor")
         amp = agent.algorithm["amp_cfg"]
         require(amp["use_amp_symmetry"] == (variant != "AmpNoSym"), "AMP symmetry")
-        require((amp["disc_batch_size"], amp["replay_capacity"]) == ((64, 4096) if is_debug else (2048, 200_000)),
+        require((amp["disc_batch_size"], amp["replay_capacity"]) == ((64, 4096) if is_debug else (512, 200_000)),
                 "AMP batch and replay capacity")
 
     print(f"Verified {task} | {type(env).__name__} | {type(agent).__name__} | {env.scene.num_envs} envs", flush=True)
