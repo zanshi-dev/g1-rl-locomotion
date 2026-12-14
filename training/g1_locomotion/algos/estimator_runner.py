@@ -59,6 +59,9 @@ class EstimatorRunner(OnPolicyRunner):
             if state is not None:
                 metadata["amp_state_dict"] = state
         super().save(path, infos=metadata)
+        observer = getattr(self, "checkpoint_observer", None)
+        if observer is not None:
+            observer(path)
 
     def load(self, path, load_optimizer=True, map_location=None):
         infos = super().load(path, load_optimizer=load_optimizer, map_location=map_location)

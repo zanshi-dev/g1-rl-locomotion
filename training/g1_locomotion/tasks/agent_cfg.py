@@ -114,3 +114,10 @@ class RoughAmpDebugV2RunnerCfg(RoughAmpFullV2RunnerCfg):
     def __post_init__(self):
         super().__post_init__()
         self.algorithm["amp_cfg"].update(disc_batch_size=64, replay_capacity=4096)
+
+
+@dataclass
+class RoughAmpH4RunnerCfg(RoughAmpFullV2RunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+        self.algorithm["amp_cfg"]["style_weight"] = 1.5

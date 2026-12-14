@@ -74,6 +74,7 @@ def _write_run_metadata(run_dir, task, env_cfg, iterations):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     print("Run metadata " + json.dumps(metadata), flush=True)
+    return git_status
 
 
 def main():
@@ -111,6 +112,7 @@ def main():
         from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 
         from g1_locomotion.algos.estimator_runner import EstimatorRunner
+        from g1_locomotion.tasks.agent_cfg import RoughAmpH4RunnerCfg
         from g1_locomotion.tasks.v2_cfgs import RoughBaselineV2EnvCfg
         from g1_locomotion.utils.export_deploy import export_deploy
 
@@ -130,16 +132,27 @@ def main():
 
         run_dir = (args.log_dir or Path("logs") / args.task / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")).resolve()
         iterations = args.max_iterations if args.max_iterations is not None else agent_cfg.max_iterations
-        _write_run_metadata(run_dir, args.task, env_cfg, iterations)
+        git_status = _write_run_metadata(run_dir, args.task, env_cfg, iterations)
         raw_env = gym.make(args.task, cfg=env_cfg)
         on_close(raw_env.close)
         env = RslRlVecEnvWrapper(raw_env)
         runner = EstimatorRunner(env, agent_cfg.to_dict(), log_dir=str(run_dir), device=device)
         if args.resume is not None:
             runner.load(str(args.resume), map_location=device)
+        telemetry = None
+        if isinstance(agent_cfg, RoughAmpH4RunnerCfg):
+            from g1_locomotion.utils.h4_metadata import H4RunMetadata
+
+            telemetry = H4RunMetadata(run_dir, env.unwrapped, agent_cfg, git_status)
+            runner.checkpoint_observer = telemetry.checkpoint
+            telemetry.write("learning")
         runner.learn(num_learning_iterations=iterations, init_at_random_ep_len=False)
+        if telemetry is not None:
+            telemetry.write("learning_returned")
         if not runner.disable_logs:
             onnx_path, yaml_path, difference = export_deploy(env.unwrapped, runner.alg.policy, run_dir)
+            if telemetry is not None:
+                telemetry.verify_export(yaml_path)
             print(f"Exported {onnx_path} and {yaml_path}; max_abs_diff={difference:.9g}")
 
 

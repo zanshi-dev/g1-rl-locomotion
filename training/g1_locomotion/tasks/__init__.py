@@ -15,10 +15,16 @@ TASKS = {
     "AmpDebug": ("v2_cfgs:RoughAmpDebugV2EnvCfg", "RoughAmpDebugV2RunnerCfg"),
 }
 
-for variant, (env_cfg, agent_cfg) in TASKS.items():
+H4_TASKS = {
+    "AmpH4": ("h4_cfgs:RoughAmpH4EnvCfg", "RoughAmpH4RunnerCfg"),
+    "AmpH4NoSupport": ("h4_cfgs:RoughAmpH4NoSupportEnvCfg", "RoughAmpH4RunnerCfg"),
+}
+
+for variant, (env_cfg, agent_cfg) in (TASKS | H4_TASKS).items():
     gym.register(
         id=f"G1-Locomotion-Rough-{variant}-v0",
-        entry_point="isaaclab.envs:ManagerBasedRLEnv",
+        entry_point=("g1_locomotion.tasks.h4_cfgs:H4LocomotionEnv" if variant in H4_TASKS
+                     else "isaaclab.envs:ManagerBasedRLEnv"),
         disable_env_checker=True,
         kwargs={"env_cfg_entry_point": f"g1_locomotion.tasks.{env_cfg}",
                 "rsl_rl_cfg_entry_point": f"g1_locomotion.tasks.agent_cfg:{agent_cfg}"},
