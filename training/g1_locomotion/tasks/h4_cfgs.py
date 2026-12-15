@@ -7,6 +7,7 @@ from isaaclab.utils import configclass
 
 from g1_locomotion.contracts import COMMAND_START
 from g1_locomotion.mdp.h4_commands import StructuredVelocityCommandCfg, body_velocity
+from g1_locomotion.mdp.h4_events import push_velocity_h4
 from g1_locomotion.mdp.h4_support import SUPPORT, SupportWindow
 from g1_locomotion.mdp.observations import FOOT_NAMES
 
@@ -94,6 +95,10 @@ class H4NoSupportRewardsCfg(H4RewardsCfg):
 class RoughAmpH4EnvCfg(RoughAmpV2EnvCfg):
     commands: H4CommandsCfg = H4CommandsCfg()
     rewards: H4RewardsCfg = H4RewardsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.events.push.func = push_velocity_h4
 
 
 @configclass

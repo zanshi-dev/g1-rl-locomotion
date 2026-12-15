@@ -115,7 +115,21 @@ def config(monkeypatch):
     curriculum = _load(monkeypatch, "mdp.curriculums")
     mock_core = SimpleNamespace(**{name: (lambda: None) for name in ("is_alive", "action_rate_l2", "joint_pos_limits",
                                                                     "joint_deviation_l1", "undesired_contacts")})
-    _module(monkeypatch, "isaaclab.utils.math", quat_apply_inverse=lambda q, x: x)
+    def quat_apply(q, x):
+        from g1_locomotion.mdp.amp_state import quat_apply_inverse_wxyz
+        return quat_apply_inverse_wxyz(torch.cat((q[:, :1], -q[:, 1:]), dim=-1), x)
+
+    def quat_apply_yaw(q, x):
+        w, a, b, c = q.unbind(-1)
+        yaw = torch.atan2(2 * (w*c + a*b), 1 - 2 * (b*b + c*c))
+        half = yaw / 2
+        z = torch.zeros_like(half)
+        return quat_apply(torch.stack((half.cos(), z, z, half.sin()), dim=-1), x)
+
+    _module(monkeypatch, "isaaclab.utils.math", quat_apply_inverse=lambda q, x: x,
+            quat_apply=quat_apply, quat_apply_yaw=quat_apply_yaw)
+    production_events = _load(monkeypatch, "mdp.events")
+    h4_events = _load(monkeypatch, "mdp.h4_events")
     _module(monkeypatch, "g1_locomotion.mdp.observations", FOOT_NAMES=("left_ankle_roll_link", "right_ankle_roll_link"),
             feet_contact=lambda env: None, pelvis_height_over_ground=lambda env: None)
     rewards = _load(monkeypatch, "mdp.rewards")
@@ -132,13 +146,17 @@ def config(monkeypatch):
         # Unrelated sections are deliberately shared fixture values, not fake Isaac resolution.
         observations = ("policy", "critic", "estimator_gt", "amp")
         actions = ("JointPositionAction",)
-        events = ("startup_DR", "reset", "push")
+        events: SimpleNamespace = SimpleNamespace(push=SimpleNamespace(
+            func=production_events.push_velocity, mode="interval", interval_range_s=(6.,10.),
+            params={"asset_cfg":entity("robot")}))
+
 
     _module(monkeypatch, "g1_locomotion.tasks.v2_cfgs", RewardsAmpV2Cfg=h3_reward,
             RoughAmpV2EnvCfg=RoughAmpV2EnvCfg)
     cmd = _load(monkeypatch, "mdp.h4_commands")
     h4 = _load(monkeypatch, "tasks.h4_cfgs")
-    return SimpleNamespace(h4=h4, cmd=cmd, h3=RoughAmpV2EnvCfg, curriculum=curriculum, rewards=rewards)
+    return SimpleNamespace(h4=h4, cmd=cmd, h3=RoughAmpV2EnvCfg, curriculum=curriculum, rewards=rewards,
+                           events=production_events, h4_events=h4_events)
 
 
 def _env(n):
