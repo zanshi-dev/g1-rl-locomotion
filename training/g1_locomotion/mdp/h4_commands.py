@@ -28,7 +28,7 @@ class StructuredVelocityCommand(mdp.UniformVelocityCommand):
         self.sampled_command = torch.zeros_like(self.vel_command_b)
         self.all_env_ids = torch.arange(self.num_envs, device=self.device)
         self.category_counts = torch.zeros(len(CATEGORIES), dtype=torch.long, device=self.device)
-        self.direction_stats = torch.zeros((len(DIRECTIONS), 10), device=self.device, dtype=torch.float64)
+        self.direction_stats = torch.zeros((len(DIRECTIONS), 16), device=self.device, dtype=torch.float64)
         self.category_edges = torch.tensor(PROBABILITIES, device=self.device).cumsum(0)[:-1]
         self.min_magnitude = self.vel_command_b.new_tensor(MINIMUM)
         self.last_recorded_step = 0
@@ -83,13 +83,20 @@ class StructuredVelocityCommand(mdp.UniformVelocityCommand):
         axes = command != 0.
         axis = axes.long().argmax(dim=1, keepdim=True)
         negative = command.gather(1, axis)[:, 0] < 0.
-        direction = torch.where(self.pure_axis(), 1 + 2 * axis[:, 0] + negative,
-                                torch.where(axes.any(dim=1), 7, 0))
-        velocity = body_velocity(self.robot).masked_fill(~axes, 0.)
-        ratio = velocity / command.masked_fill(~axes, 1.)
+        pure = self.pure_axis()
+        sampled_mixed = (self.category == 5) & (command == self.sampled_command).all(dim=1)
+        direction = torch.where(pure, 1 + 2 * axis[:, 0] + negative,
+                                torch.where(axes.any(dim=1) | sampled_mixed, 7, 0))
+        velocity = body_velocity(self.robot)
+        pure_axes = pure[:, None] & axes
+        ratio = velocity.masked_fill(~pure_axes, 0.) / command.masked_fill(~pure_axes, 1.)
+        # 混合指令的全部轴（含零目标）只累积平方误差和样本数。
+        mixed_axes = (direction == 7)[:, None].expand_as(axes)
+        squared_error = (velocity - command).masked_fill(~mixed_axes, 0.).square()
         ended = env.reset_terminated | env.reset_time_outs
         sample = torch.cat((torch.ones_like(ended[:, None]), (~env.reset_terminated)[:, None],
-                            ended[:, None], (ended & ~env.reset_terminated)[:, None], axes, ratio), dim=1)
+                            ended[:, None], (ended & ~env.reset_terminated)[:, None], pure_axes, ratio,
+                            mixed_axes, squared_error), dim=1)
         self.direction_stats.index_add_(0, direction, sample.to(self.direction_stats.dtype))
 
     def _update_metrics(self):

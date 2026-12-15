@@ -26,4 +26,15 @@ PYTHONPATH=training python scripts/eval_h4.py B=/path/to/policy.onnx:/path/to/de
   --output-dir /path/to/new-directory
 ```
 
-可追加多个模型。可选 `--course-ranges` 提供每个模型在训练日志中的实际范围，格式为模型名映射到 `[[vx_min,vx_max],[vy_min,vy_max],[wz_min,wz_max]]`。未提供历史范围时，OOD 留空。病例可以显式设置 `bypass_yaml_limits`，同时保留实际命令及限幅状态。默认 direct reset，harness 仅用于固定指令并单列。另可开启 `--verify-diagnostic` 对比关闭与打开记录时的控制摘要。支撑代理从相邻 50 Hz 步离线计算，独立于 500 Hz 事件。若原生尾帧只有位姿，最后一个奖励时刻标为缺测。
+省略 `--cases` 会运行 `scripts/h4_screen_cases.json` 中的 11 个确定性工况。每条 10 s，分别报告 0–2 s 和 2–10 s，核心五项有单独标记。自定义病例仍支持固定命令及连续切换。训练继续决策使用确定性 ONNX 闭环结果。
+
+`--course-ranges` 读取模型名到实际 `params/model_<iter>.json` 的路径或对象映射。默认识别同次运行目录中的 checkpoint 导出及快照。外部配对时在元数据中提供匹配的 `onnx_sha256`。只有能识别同一 checkpoint 时才从 `effective_config.sampling.live_ranges` 标记 in-domain/OOD。其余标记 `unknown`。范围比较基于请求命令，YAML 限幅的实际值单独记录。
+
+结果区分指标计算、契约与功能达标。病例可配置 `"functional_thresholds":[{"phase":1,"window":"steady","metric":"com_completion_vx","min":0.7}]`。未配置门槛的功能判定留空，已识别的真实摔倒计为功能失败。批量退出 1 表示有契约异常，退出 2 表示契约有效但有显式功能门槛未达到。原始轨迹、报告和可计算的诊断结果保留，截断轨迹仅用有观测的区间计算。
+
+默认 direct reset，harness 仅用于固定指令并单列。开启 `--verify-diagnostic` 会比较记录开关的控制摘要。支撑代理由相邻 50 Hz 步离线计算，500 Hz 事件独立报告。若原生尾帧只有位姿，最后一个奖励时刻留空。
+
+## Gate 0 验证需求
+
+- Gate 0-A 使用 H4-B、64 环境、20 轮，核对真实配置、四核奖励、77D/154D AMP、480D 输入、213D Critic、ONNX 导出、有限值和完成标记。在无额外控制步时，方向统计应共 30,720 样本、614.4 env·s。
+- Gate 0-B 使用独立短探针，覆盖局部 reset、主动 timeout、真实终止、同值重采样、命令切换、推扰后根状态缓存、未重置环境历史和奖励时刻接触缓存。20 轮正常采集仅对应 9.6 s 控制时间，timeout 需主动触发。

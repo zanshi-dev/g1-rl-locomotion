@@ -3,6 +3,7 @@
 import hashlib
 import importlib.metadata
 import json
+import math
 import platform
 from pathlib import Path
 
@@ -50,6 +51,28 @@ def software_versions():
     return versions
 
 
+def direction_exposure(command, step_dt):
+    from g1_locomotion.mdp.h4_commands import DIRECTIONS
+
+    directions = {}
+    for name, data in zip(DIRECTIONS, command.direction_stats.tolist(), strict=True):
+        count, alive, ended, survived, *axes = data
+        directions[name] = {
+            "samples": int(count), "effective_s": count * step_dt,
+            "surviving_samples": int(alive), "sample_survival_fraction": alive / count if count else None,
+            "completed_episodes_at_this_direction": int(ended),
+            "episode_survival_fraction": survived / ended if ended else None,
+            "pure_axis_samples": dict(zip(COMMAND_AXES, map(int, axes[:3]), strict=True)),
+            "pure_axis_signed_completion": {axis: total / n if n else None
+                                            for axis, n, total in zip(COMMAND_AXES, axes[:3], axes[3:6], strict=True)},
+            "mixed_axis_samples": dict(zip(COMMAND_AXES, map(int, axes[6:9]), strict=True)),
+            "mixed_axis_effective_s": dict(zip(COMMAND_AXES, (n * step_dt for n in axes[6:9]), strict=True)),
+            "mixed_axis_rmse": {axis: math.sqrt(total / n) if n else None
+                                for axis, n, total in zip(COMMAND_AXES, axes[6:9], axes[9:12], strict=True)},
+        }
+    return directions
+
+
 class H4RunMetadata:
     def __init__(self, run_dir, env, agent_cfg, git_status):
         from .export_deploy import deploy_config
@@ -76,21 +99,9 @@ class H4RunMetadata:
         self.write("initialized")
 
     def write(self, stage, checkpoint=None):
-        from g1_locomotion.mdp.h4_commands import CATEGORIES, DIRECTIONS
+        from g1_locomotion.mdp.h4_commands import CATEGORIES
 
         env = self.env
-        directions = {}
-        for name, data in zip(DIRECTIONS, self.command.direction_stats.tolist(), strict=True):
-            count, alive, ended, survived, *axes = data
-            directions[name] = {
-                "samples": int(count), "effective_s": count * env.step_dt,
-                "surviving_samples": int(alive), "sample_survival_fraction": alive / count if count else None,
-                "completed_episodes_at_this_direction": int(ended),
-                "episode_survival_fraction": survived / ended if ended else None,
-                "nonzero_axis_samples": dict(zip(COMMAND_AXES, map(int, axes[:3]), strict=True)),
-                "signed_completion": {axis: total / n if n else None
-                                      for axis, n, total in zip(COMMAND_AXES, axes[:3], axes[3:], strict=True)},
-            }
         runtime = {
             "stage": stage, "environment_control_steps": env.common_step_counter,
             "effective_config": effective_config(env.reward_manager.get_term_cfg, self.command.cfg, self.agent_cfg),
@@ -98,7 +109,7 @@ class H4RunMetadata:
                            for axis in ("xy", "yaw")
                            for state in (getattr(env, f"g1_{axis}_cmd_state_v2", {}),)},
             "resampled_categories": dict(zip(CATEGORIES, self.command.category_counts.tolist(), strict=True)),
-            "direction_exposure": directions,
+            "direction_exposure": direction_exposure(self.command, env.step_dt),
         }
         if checkpoint is not None:
             runtime["checkpoint"] = Path(checkpoint).name

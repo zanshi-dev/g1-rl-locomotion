@@ -1,0 +1,13 @@
+[
+  {"name": "stand", "duration_s": 10, "schedule": [[0, 0, 0, 0]], "core_screen": false},
+  {"name": "forward_0p2", "duration_s": 10, "schedule": [[0, 0.2, 0, 0]], "core_screen": false},
+  {"name": "forward_0p5", "duration_s": 10, "schedule": [[0, 0.5, 0, 0]], "core_screen": false},
+  {"name": "backward_0p3", "duration_s": 10, "schedule": [[0, -0.3, 0, 0]], "core_screen": true},
+  {"name": "backward_0p5", "duration_s": 10, "schedule": [[0, -0.5, 0, 0]], "core_screen": false},
+  {"name": "left_0p2", "duration_s": 10, "schedule": [[0, 0, 0.2, 0]], "core_screen": true},
+  {"name": "right_0p2", "duration_s": 10, "schedule": [[0, 0, -0.2, 0]], "core_screen": true},
+  {"name": "left_0p3", "duration_s": 10, "schedule": [[0, 0, 0.3, 0]], "core_screen": false},
+  {"name": "right_0p3", "duration_s": 10, "schedule": [[0, 0, -0.3, 0]], "core_screen": false},
+  {"name": "yaw_pos_0p5", "duration_s": 10, "schedule": [[0, 0, 0, 0.5]], "core_screen": true},
+  {"name": "yaw_neg_0p5", "duration_s": 10, "schedule": [[0, 0, 0, -0.5]], "core_screen": true}
+]
