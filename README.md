@@ -35,9 +35,9 @@ Unitree G1 29-DoF 人形机器人强化学习运动控制（v2.0.0）。基于 I
 
 ## 系统架构
 
-![系统架构](docs/figures/v2/system_architecture.png)
+![系统架构](docs/figures/fig0_system_architecture.svg)
 
-*Isaac Lab 并行训练、GMR + Pinocchio 动作数据处理、ONNX 单图导出与 C++ Sim2Sim 部署。* [观测与接口契约详图](docs/figures/v2/observation_contract.png)
+*基础训练与部署架构。v2 新增四象限电机约束、AMP 动作数据管线与接触级步态诊断。* [v2 完整架构](docs/figures/v2/system_architecture.png) [观测与接口契约详图](docs/figures/v2/showcase_v11/observation_contract.png)
 
 ## 算法与物理对齐
 
@@ -59,7 +59,7 @@ Unitree G1 29-DoF 人形机器人强化学习运动控制（v2.0.0）。基于 I
 | `H4-B` | 奖励优化与异常步态诊断 | 10 / 10 | —（44 次独立筛查） |
 | `V1.1` | 初始策略（固定力矩上限） | — | 20/21 |
 
-![平移与偏航课程训练曲线](docs/figures/v2/showcase_cn/curriculum_cn.png)
+![平移与偏航课程训练曲线](docs/figures/v2/showcase_v11/curriculum_cn.png)
 
 *含对称增强的 AMP 策略达到偏航课程 10 级，无对称增强组保持在 0 级。* [原版完整训练图](docs/figures/v2/h3_training_curriculum.png)
 
@@ -72,7 +72,7 @@ Unitree G1 29-DoF 人形机器人强化学习运动控制（v2.0.0）。基于 I
 
 地形对照反映电机模型、域随机化与对称增强的联合改进，两代力矩限幅口径和实际运行时长不同。部分历史工况放开指令限幅，最终演示未绕过限幅。完整运行仅表示达到测试时长，不等同于全部跟踪或步态指标达标。
 
-![84 组多策略仿真评测矩阵](docs/figures/v2/matrix_84_tracking_heatmap.png)
+![84 组多策略仿真评测矩阵](docs/figures/v2/showcase_v11/matrix_84_tracking_heatmap.png)
 
 *基础全向、参数扰动、粗糙地形、宽速域及外力扰动工况。* [指标定义与技术细节](docs/v2_technical.md)
 
@@ -88,7 +88,7 @@ Unitree G1 29-DoF 人形机器人强化学习运动控制（v2.0.0）。基于 I
 
 高速转向（`vx=0.4 m/s, wz=1.0 rad/s`）时，含对称增强与无对称增强的 AMP 策略偏航 RMSE 分别为 **0.251 / 0.514 rad/s**。这是 PPO 镜像增强及损失项与 AMP 状态转移镜像的联合消融，不拆分单个组件贡献。
 
-![13 种前进工况机械能效对比](docs/figures/v2/showcase_cn/forward_13_cn.png)
+![13 种前进工况机械能效对比](docs/figures/v2/showcase_v11/forward_13_cn.png)
 
 *AMP 在前进工况具有机械 CoT 与力矩变化率优势，但低速倒走和横移存在停滞或偏置，因此默认部署仍采用 `BaselineV2`。* [英文原图](docs/figures/v2/forward_13_comparison.png)
 
@@ -113,7 +113,7 @@ Unitree G1 29-DoF 人形机器人强化学习运动控制（v2.0.0）。基于 I
 
 四个检查点（1000 / 1500 / 2000 / 3499）各执行 11 个固定命令。每个检查点的五项核心工况均为 **0/5** 达到 30% 稳态目标轴有符号完成率门槛，八项纯平移工况均为 **0/8** 达到至少 4 次有效支撑切换。H4-A 未进行正式训练，无法辨识单项奖励贡献。
 
-![奖励优化实验四检查点诊断](docs/figures/v2/showcase_cn/gait_cn.png)
+![奖励优化实验四检查点诊断](docs/figures/v2/showcase_v11/gait_cn.png)
 
 *平均速度与存活时长不足以识别双足步态退化，需结合足端接触序列进行闭环验收。* [英文原图](docs/figures/v2/h4_speed_gait.png)
 
