@@ -4,6 +4,10 @@ Unitree G1 29-DoF 人形机器人强化学习运动控制（v2.0.0）。基于 I
 
 [观看 82 秒演示视频（1280×720 @ 50 fps）](media/v2/g1_demo_interview_cn.mp4) · [v2.0.0 发布资产](https://github.com/zanshi-dev/g1-rl-locomotion/releases/tag/v2.0.0) · [版本冻结记录](docs/v2_release.md) · [v1.1.0 历史版本](https://github.com/zanshi-dev/g1-rl-locomotion/releases/tag/v1.1.0)
 
+
+https://github.com/user-attachments/assets/96cc19d4-54f7-4cb4-9404-f9d155d7469e
+
+
 <table>
   <tr>
     <th width="50%">全向运动策略与外力抗扰</th>
