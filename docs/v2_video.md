@@ -1,44 +1,26 @@
-# 82 秒演示录制方案
+# v2.0.0 中文演示视频
 
-画面以现有 C++ MuJoCo 录制为主。图表来自候选包，案例间采用相同画幅、相机与颜色。每个独立物理对照统一取 10 秒原片，片中标出剪辑时间。字幕显示「仿真」「Seed 42」及正在播放的策略名称。
+[观看或下载完整视频](../media/v2/g1_demo_interview_cn.mp4)。82 s，720p，50 fps；全部运动画面来自 C++ MuJoCo 原生录制，未变速或使用生成式画面。
 
-| 成片时间 | 画面 | 策略与命令 | 遥测与字幕 |
-| --- | --- | --- | --- |
-| 00–08 s | G1 和简化系统架构 | BaselineV2 平地站立 | 480D 历史，50 Hz ONNX，500 Hz 物理 |
-| 08–25 s | 默认策略平地闭环，前进和倒走分镜 | BaselineV2，分别 +0.5 / −0.3 m/s | 请求 vx、机身三轴 RMSE、结束原因，保留原播放速度 |
-| 25–35 s | 粗糙地形原片 | BaselineV2，+0.6 m/s | M3、相对地形、原窗口时长 |
-| 35–50 s | 正向同步并排及 CoT/力矩变化率图 | BaselineV2、AmpFull，+0.5 m/s | 机械 CoT、N·m/s、历史测得平面速率大小；指标是原 10 s M1 统计 |
-| 50–60 s | 对称性消融与课程图 | AmpFull、AmpNoSym，+0.5 m/s | PPO 和 AMP 镜像联合消融，课程级和种子 |
-| 60–76 s | H4-B 正向同步跳跃、核心倒走、四 checkpoint 图 | H4-B 3499，+0.5 / −0.3 m/s | 历史稳态 CoM 有符号速度、20/5 N 接触定义、60 ms 有效支撑切换、同步跳跃数 |
-| 76–82 s | 证据索引、范围和结尾 | 静态图 | 真机部署未完成、H4-A 无正式对照、单 Seed |
+| 时间 | 内容 | 实际模型与工况 |
+| --- | --- | --- |
+| 0–2 s | 项目封面 | 29 DoF、PPO / AMP、C++ / ONNX |
+| 2–16 s | 全向运动控制与状态机 | BaselineV2，14 s 命令脚本 |
+| 16–27 s | 电机建模与复杂地形 | BaselineV2 / V1.1，M3/rough，1–12 s 节选 |
+| 27–37 s | 多方向外力抗扰 | BaselineV2，M5/push_200n，15 s 原片的 2.5–12.5 s 节选 |
+| 37–46 s | AMP 步态与机械能效 | BaselineV2 / AmpFull，M1/forward，1–10 s 节选 |
+| 46–50 s | 前进工况能效对比 | 13 种同指令配对 |
+| 50–57 s | 对称增强与转向跟踪 | AmpFull / AmpNoSym，M4/fast_turn，1–8 s 节选 |
+| 57–61 s | 课程学习对比 | 平移与偏航课程 |
+| 61–69 s | 异常步态诊断 | AmpFull / H4-B 3499，+0.5 m/s，2–10 s 稳态窗 |
+| 69–73 s | 后退响应 | H4-B 3499，−0.3 m/s，2–6 s 节选；统计来自 2–10 s |
+| 73–77 s | 奖励优化检查点评估 | 44 次确定性筛查 |
+| 77–82 s | 项目成果与边界 | 量化结果、部署频率、单种子与真机限制 |
 
-## 原片录制
+## 数据与复现
 
-使用部署二进制已有 `--record`。WSLg、X11 或 Xvfb 提供隐藏 GLFW 上下文，FFmpeg 需要 libx264。每段记录视频和原生 JSON，使用 ffprobe 检查分辨率、50 fps 与帧数。以下从候选工作树根目录运行。 `--cmd-script` 支持绝对仿真时间和命令切换，时间为 20 ms 的整数倍。
+原生 HUD 为录制时的实时信息；叠加的机械指标、课程等级和接触事件计数来自冻结评测数据，不是从视频画面推测。粗糙地形为联合改进对照，初始策略提前跌倒；200 N 原片四次施力，合计 120 N·s；三种力级各一个完整测试，合计 3/3 未跌倒，不宣称已经通过独立恢复判据。
 
-```bash
-mkdir -p .audit/v2_video
-binary=deploy_cpp/build/g1_sim2sim
-flat=assets/g1/scene_29dof.xml
-rough=assets/g1/scene_29dof_rough.xml
-out=.audit/v2_video
-record() {
-  local name=$1 model=$2 scene=$3 duration=$4 schedule=$5
-  "$binary" --model "$scene" --policy "$RC/models/$model/policy.onnx" \
-    --config "$RC/models/$model/deploy.yaml" --record "$out/$name.mp4" \
-    --duration "$duration" --standup-mode direct --cmd-script "$schedule" \
-    --json-out "$out/$name.json"
-}
-record baseline_stand BaselineV2 "$flat" 10 '0:0,0,0'
-record baseline_forward BaselineV2 "$flat" 10 '0:0.5,0,0'
-record baseline_backward BaselineV2 "$flat" 10 '0:-0.3,0,0'
-record baseline_rough BaselineV2 "$rough" 12 '0:0.6,0,0'
-record ampfull_forward AmpFull "$flat" 10 '0:0.5,0,0'
-record ampnosym_forward AmpNoSym "$flat" 10 '0:0.5,0,0'
-record h4_forward H4-B/3499 "$flat" 10 '0:0.5,0,0'
-record h4_backward H4-B/3499 "$flat" 10 '0:-0.3,0,0'
-record baseline_switch BaselineV2 "$flat" 12 '0:0.5,0,0;6:-0.3,0,0'
-ffprobe -v error -show_entries stream=width,height,r_frame_rate,nb_frames "$out/baseline_forward.mp4"
-```
+本次生成使用独立工具 `g1_interview_final.zip`（SHA-256 见[冻结记录](v2_release.md)）。原工具以候选提交 e381c9c 为录制基线、原始 RC 数据包为指标输入，并保留十段原片、原生报告、图表绘制脚本及媒体验收日志。源码发布版本不自动提供这些本地归档和训练资产。GIF 使用本地 `g1_make_final_gifs.sh` 生成，按成片路径指针读取视频；生成后的内部文件名由冻结工具映射为公开名称。完整录制命令见独立工具 `run_final.sh`，需在其原候选基线运行，并设置 `G1_PLOT_PY` 为已安装 Matplotlib 的 Python。已录制素材可通过原工具 `render_interview.sh RAW_DIR RC_PACKAGE NATIVE_AUDIT NEW_OUTPUT_DIR` 重新剪辑；完整录制请使用其原始 README 及候选基线，不要修改冻结模型或绕过工作树门禁。
 
-原生 JSON 包含存活时长、终止原因、RMSE、机械功率、CoT、力矩变化率、净空及接触汇总。2–10 s 的 H4 数值取自历史诊断 `h4_checkpoint_windows.csv`，在画面标明「归档同工况」。若需要逐帧叠加，使用原有本地 50 Hz 诊断 trace 的 `time`、请求/实际指令、骨盆 CoM 速度、双足接触与力矩，先核对策略 SHA、初始化、窗口及 tick。剪辑沿用 `scripts/record_demo.sh` 的 FFmpeg 做法；该旧脚本的预设素材对应 v1.1。完整 82 秒成片由剪辑环节完成。
+首页 GIF 公开名称为 `push_recovery.gif`、`amp_energy_comparison.gif`、`gait_diagnosis.gif`（原生成工具内部名称不变）。首页 GIF 均从最终中文视频按原速截取 4.8 s，分别为 27.2–32.0 s 外力抗扰、37.2–42.0 s AMP 步态、61.5–66.3 s 异常步态诊断；GIF 内指标仍对应完整评测统计窗口。GIF 为预览，完整字幕请观看主视频。中文图表与历史英文图表均保留，原始 CSV 未改动。
